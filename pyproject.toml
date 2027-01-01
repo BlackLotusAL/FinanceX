@@ -1,0 +1,7 @@
+[project]
+name = "financex"
+version = "2.0.0"
+description = "零依赖、纯本机离线的个人收支与净资产管理"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
