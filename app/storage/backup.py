@@ -1,4 +1,4 @@
-"""统一自动备份：每日首次启动限 1 份 + 导入前 + 覆盖快照前，全局保留最近 10 份。"""
+"""统一自动备份：每日首次启动限 1 份 + 导入前备份，全局保留最近 10 份。"""
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -9,7 +9,8 @@ from . import db
 KINDS = {
     "startup": "每日首次启动备份",
     "import": "导入前备份",
-    "stocktake": "覆盖快照前备份",
+    "manual": "手动备份",
+    "restore": "恢复前自动备份",
 }
 
 
@@ -84,3 +85,32 @@ def listing():
             "size": f.stat().st_size,
         })
     return out
+
+
+def resolve_file(filename: str) -> Path | None:
+    """严格在有效备份列表中按文件名定位路径，杜绝路径穿越。"""
+    name = (filename or "").strip()
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return None
+    for f, _, _ in _valid_files():
+        if f.name == name:
+            return f
+    return None
+
+
+def restore(filename: str) -> Path:
+    """从指定备份安全恢复：恢复前先自动备份当前库，再使用 SQLite 在线 backup() 覆盖恢复。"""
+    src_path = resolve_file(filename)
+    if not src_path:
+        raise LookupError("指定的备份文件不存在")
+    # 恢复前先为当前库留一份防后悔备份
+    create("restore")
+    with db.lock():
+        src = sqlite3.connect(str(src_path))
+        dst = sqlite3.connect(str(config.DB_PATH))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+    return src_path

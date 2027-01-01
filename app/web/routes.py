@@ -1,9 +1,9 @@
-"""24 个极简 JSON API 路由定义与入参校验。"""
+"""极简 JSON API 路由定义与入参校验。"""
 import re
 from datetime import date as Date
 
 from .. import __version__, config
-from ..services import importer, ledger, reports, stocktake, templates
+from ..services import balance_sheet, importer, ledger, reports, salary, trading
 from ..storage import backup, db
 
 ROUTES = []
@@ -52,27 +52,119 @@ def meta(conn, q, b):
     return {
         "version": __version__,
         "today": Date.today().isoformat(),
+        "latest_month": reports.latest_flow_month(conn),
         "db": str(config.DB_PATH),
         "groups": [
             {"id": g, "type": db.GRP_TYPE[g], "label": db.GRP_LABELS[g]}
             for g in db.GRP_ORDER
         ],
         "categories": ledger.categories(conn),
-        "accounts": stocktake.visible_accounts(conn),
+        "fx_rates": trading.get_fx_rates(conn),
+        "trading_accounts": db.rows(conn.execute("SELECT id, name, currency, category FROM trading_accounts ORDER BY sort")),
     }
 
 
 @route("GET", "/api/overview")
 def overview(conn, q, b):
-    return stocktake.overview(conn, q.get("month") or None)
+    return reports.overview_data(conn, q.get("year") or None)
+
+
+@route("GET", "/api/balance-sheet")
+def balance_sheet_view(conn, q, b):
+    return balance_sheet.overview(conn, q.get("year") or None)
+
+
+@route("GET", "/api/balance-sheet/snapshot")
+def balance_sheet_snapshot_get(conn, q, b):
+    month = _month(q.get("month"), reports.latest_flow_month(conn))
+    return balance_sheet.get_snapshot(conn, month)
+
+
+@route("POST", "/api/balance-sheet/snapshot")
+def balance_sheet_snapshot_save(conn, q, b):
+    month = _month(b.get("month"))
+    items = b.get("items") or []
+    return balance_sheet.save_snapshot(conn, month, items)
+
+
+@route("GET", "/api/sankey")
+def sankey(conn, q, b):
+    month = q.get("month") or None
+    year = q.get("year") or None
+    return reports.sankey_data(conn, month=month, year=year)
+
+
+# ---------- 交易账户 ----------
+
+@route("GET", "/api/trading")
+def trading_view(conn, q, b):
+    return trading.trading_overview(conn, q.get("year") or None)
 
 
 # ---------- 账单与流水 ----------
 
 @route("GET", "/api/bills")
 def bills(conn, q, b):
-    month = _month(q.get("month"), Date.today().strftime("%Y-%m"))
+    month = _month(q.get("month"), reports.latest_flow_month(conn))
     return ledger.bills_data(conn, month)
+
+
+@route("GET", "/api/flows/search")
+def flows_search(conn, q, b):
+    y = q.get("year") or reports.latest_flow_year(conn)
+    kw = (q.get("q") or "").strip().lower()
+    rows = db.rows(conn.execute(
+        "SELECT f.*, c.grp, c.name AS cat_name FROM flows f "
+        "LEFT JOIN categories c ON c.id = f.category_id "
+        "WHERE substr(f.date, 1, 4) = ? ORDER BY f.date DESC, f.id DESC",
+        (y,),
+    ))
+    if kw:
+        rows = [
+            f for f in rows
+            if kw in (f.get("merchant") or "").lower()
+            or kw in (f.get("description") or "").lower()
+            or kw in (f.get("cat_name") or "").lower()
+            or kw in (f.get("tag") or "").lower()
+        ]
+    return {"year": y, "q": q.get("q") or "", "flows": rows, "summary": ledger.summarize(rows)}
+
+
+@route("POST", "/api/flows/batch")
+def flows_batch(conn, q, b):
+    raw_ids = b.get("ids") or []
+    ids = sorted({int(x) for x in raw_ids if str(x).isdigit()})
+    if not ids:
+        raise ApiError("请先选择至少一条流水")
+    action = (b.get("action") or "").strip()
+    marks = ",".join("?" * len(ids))
+    with db.lock():
+        if action == "delete":
+            cur = conn.execute(f"DELETE FROM flows WHERE id IN ({marks})", ids)
+            conn.commit()
+            return {"ok": True, "count": cur.rowcount}
+        if action == "categorize":
+            cid = b.get("category_id")
+            if cid in (None, ""):
+                cur = conn.execute(
+                    f"UPDATE flows SET category_id=NULL, updated=? WHERE id IN ({marks})",
+                    [db.now(), *ids],
+                )
+                conn.commit()
+                return {"ok": True, "count": cur.rowcount}
+            cid = int(cid)
+            cat_row = db.one(conn.execute("SELECT id, grp FROM categories WHERE id=?", (cid,)))
+            if not cat_row:
+                raise ApiError("分类不存在")
+            target_type = db.GRP_TYPE[cat_row["grp"]]
+            # 仅更新与分类收支类型一致的流水（防止误把收入标为支出分类）
+            cur = conn.execute(
+                f"UPDATE flows SET category_id=?, updated=? WHERE id IN ({marks}) AND type=?",
+                [cid, db.now(), *ids, target_type],
+            )
+            conn.commit()
+            return {"ok": True, "count": cur.rowcount}
+    raise ApiError("不支持的批量操作")
 
 
 @route("POST", "/api/flows")
@@ -129,50 +221,28 @@ def flow_delete(conn, q, b, fid):
     return {"ok": True}
 
 
-# ---------- 固定收支模板 ----------
+# ---------- 工资单 ----------
 
-@route("GET", "/api/templates")
-def templates_list(conn, q, b):
-    month = q.get("month") or None
-    if month:
-        month = _month(month)
-    return {"month": month, "items": templates.list_for_month(conn, month)}
+@route("GET", "/api/salary")
+def salary_get(conn, q, b):
+    month = _month(q.get("month"), reports.latest_flow_month(conn))
+    return salary.get_sheet(conn, month)
 
 
-@route("POST", "/api/templates")
-def templates_create(conn, q, b):
-    b = {**b, "amount": _num(b.get("amount"))}
-    return templates.create(conn, b)
-
-
-@route("PUT", r"/api/templates/(\d+)")
-def templates_update(conn, q, b, tid):
-    b = {**b, "amount": _num(b.get("amount"))}
-    return templates.update(conn, tid, b)
-
-
-@route("DELETE", r"/api/templates/(\d+)")
-def templates_delete(conn, q, b, tid):
-    return templates.delete(conn, tid)
-
-
-@route("POST", "/api/templates/apply")
-def templates_apply(conn, q, b):
+@route("POST", "/api/salary")
+def salary_save(conn, q, b):
     month = _month(b.get("month"))
-    items = []
-    for it in b.get("items", []):
-        row = {"id": int(it["id"])}
-        if "amount" in it:
-            row["amount"] = _num(it["amount"])
-        items.append(row)
-    return templates.apply(conn, month, items)
+    date_s = _date(b.get("date"))
+    inc = [{**x, "amount": _num(x["amount"]) if x.get("amount") not in (None, "") else 0.0} for x in b.get("income_items", [])]
+    ded = [{**x, "amount": _num(x["amount"]) if x.get("amount") not in (None, "") else 0.0} for x in b.get("deduct_items", [])]
+    return salary.save_sheet(conn, month, date_s, inc, ded)
 
 
 # ---------- 账单导入 ----------
 
 @route("POST", "/api/import/preview")
 def import_preview(conn, q, b):
-    return importer.preview(conn, b.get("files", []))
+    return importer.preview(conn, b.get("files", []), passwords=b.get("passwords"))
 
 
 @route("POST", "/api/import/confirm")
@@ -184,55 +254,22 @@ def import_confirm(conn, q, b):
             "date": _date(r.get("date")),
             "amount": _num(r.get("amount")),
         })
-    return importer.confirm(conn, rows)
-
-
-# ---------- 账户与记余额 ----------
-
-@route("POST", "/api/accounts")
-def account_create(conn, q, b):
-    return stocktake.create_account(conn, b.get("name", ""), b.get("note", ""))
-
-
-@route("PUT", r"/api/accounts/(\d+)")
-def account_update(conn, q, b, aid):
-    return stocktake.update_account(conn, aid, b.get("name"), b.get("note"))
-
-
-@route("DELETE", r"/api/accounts/(\d+)")
-def account_remove(conn, q, b, aid):
-    return stocktake.remove_account(conn, aid)
-
-
-@route("GET", "/api/stocktake")
-def stocktake_get(conn, q, b):
-    month = _month(q.get("month"), ledger.default_stock_month())
-    return stocktake.stocktake_form(conn, month)
-
-
-@route("POST", "/api/stocktake")
-def stocktake_save(conn, q, b):
-    month = _month(b.get("month"))
-    date_s = _date(b.get("date"))
-    balances = []
-    for it in b.get("balances", []):
-        v = it.get("balance")
-        balances.append({
-            "account_id": int(it["account_id"]),
-            "balance": None if v in (None, "") else _num(v, "余额"),
-        })
-    return stocktake.save_stocktake(conn, month, date_s, balances)
+    payload = {
+        "rows": rows,
+        "trading": b.get("trading") or {},
+        "verified_db_ids": b.get("verified_db_ids") or [],
+    }
+    return importer.confirm(conn, payload)
 
 
 # ---------- 利润表 ----------
 
 @route("GET", "/api/is")
 def income_statement(conn, q, b):
-    year = q.get("year") or str(Date.today().year)
-    return reports.income_statement(conn, year)
+    return reports.income_statement(conn, q.get("year") or None)
 
 
-# ---------- 分类、备份与导出 ----------
+# ---------- 分类与备份 ----------
 
 @route("POST", "/api/categories")
 def cat_create(conn, q, b):
@@ -285,9 +322,6 @@ def cat_delete(conn, q, b, cid):
     n = conn.execute("SELECT COUNT(*) FROM flows WHERE category_id=?", (cid,)).fetchone()[0]
     if n:
         raise ApiError(f"「{c['name']}」还有 {n} 笔流水，请先把它们改到别的分类")
-    t_n = conn.execute("SELECT COUNT(*) FROM templates WHERE category_id=?", (cid,)).fetchone()[0]
-    if t_n:
-        raise ApiError(f"「{c['name']}」正被 {t_n} 条固定收支模板使用，请先修改对应模板")
     conn.execute("DELETE FROM categories WHERE id=?", (cid,))
     conn.commit()
     return {"ok": True}
@@ -296,3 +330,16 @@ def cat_delete(conn, q, b, cid):
 @route("GET", "/api/backups")
 def backups_list(conn, q, b):
     return {"items": backup.listing(), "dir": str(config.BACKUP_DIR)}
+
+
+@route("POST", "/api/backups")
+def backups_create(conn, q, b):
+    backup.create("manual")
+    return {"ok": True, "items": backup.listing(), "dir": str(config.BACKUP_DIR)}
+
+
+@route("POST", "/api/backups/restore")
+def backups_restore(conn, q, b):
+    fname = (b.get("file") or "").strip()
+    backup.restore(fname)
+    return {"ok": True, "restored": fname, "items": backup.listing(), "dir": str(config.BACKUP_DIR)}

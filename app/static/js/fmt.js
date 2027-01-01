@@ -55,7 +55,30 @@ export function monthAdd(m, n) {
   return `${y}-${String(mo).padStart(2, '0')}`;
 }
 
-export const SRC_NAME = { alipay: '支付宝', wechat: '微信', manual: '手动', template: '固定收支' };
+export const SRC_NAME = {
+  alipay: '支付宝',
+  wechat: '微信',
+  credit_card: '信用卡',
+  manual: '手动',
+  template: '固定收支',
+};
+export const CCY_SYM = { CNY: '¥', USD: '$', HKD: 'HK$' };
+
+export function fmtCcy(n, ccy = 'CNY', dp = 2) {
+  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  const sym = CCY_SYM[ccy] || `${ccy} `;
+  const v = Math.abs(n) < 0.5 * 10 ** -dp ? 0 : n;
+  const s = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
+  return v < 0 ? `${MINUS}${sym}${s}` : `${sym}${s}`;
+}
+
+export function sgnCcy(n, ccy = 'CNY', dp = 2) {
+  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  const sym = CCY_SYM[ccy] || `${ccy} `;
+  const s = fmt(Math.abs(n), dp);
+  if (Math.abs(n) < 0.5 * 10 ** -dp) return `${sym}${s}`;
+  return `${n > 0 ? '+' : MINUS}${sym}${s}`;
+}
 export const TYPE_NAME = { income: '收入', expense: '支出' };
 export const GRP_NAME = { salary: '工资收入', invest: '投资与其他收入', deduct: '工资减扣', consume: '消费支出' };
 

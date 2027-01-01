@@ -27,15 +27,10 @@ def clamp_day(day: int, month: str):
     return f"{month}-{d:02d}", d != int(day)
 
 
-def default_stock_month(today=None) -> str:
-    today = today or Date.today()
-    return month_add(today.strftime("%Y-%m"), -1)
-
-
 def categories(conn):
     return db.rows(conn.execute(
         "SELECT id, grp, name, sort FROM categories "
-        "ORDER BY CASE grp WHEN 'salary' THEN 1 WHEN 'invest' THEN 2 WHEN 'deduct' THEN 3 ELSE 4 END, sort, id"
+        "ORDER BY CASE grp WHEN 'salary' THEN 1 WHEN 'invest' THEN 2 WHEN 'deduct' THEN 3 WHEN 'consume' THEN 4 ELSE 5 END, sort, id"
     ))
 
 
@@ -63,20 +58,28 @@ def month_flows(conn, month: str):
 
 
 def summarize(flows):
-    """收入、支出（工资减扣 / 消费支出）、结余、储蓄率。"""
-    income = sum(f["amount"] for f in flows if f["type"] == "income")
+    """经常性收入、支出（工资减扣 / 消费支出）、经营结余、税后储蓄率、已实现投资损益。
+
+    方案 A：已实现投资损益（grp='realized'）不计入经常性收入与储蓄率，单独列示并汇总至综合净利润。
+    """
+    income = sum(f["amount"] for f in flows if f["type"] == "income" and f.get("grp") != "realized")
+    realized_pnl = sum(f["amount"] for f in flows if f.get("grp") == "realized")
     expense = sum(f["amount"] for f in flows if f["type"] == "expense")
     deduct = sum(f["amount"] for f in flows if f["type"] == "expense" and f.get("grp") == "deduct")
     has_salary = any(f["type"] == "income" and f.get("grp") == "salary" for f in flows)
+    net_income = income - deduct
     balance = income - expense
-    rate = (balance / income) if (has_salary and income > EPS) else None
+    rate = (balance / net_income) if (has_salary and net_income > EPS) else None
     return {
         "income": round(income, 2),
+        "net_income": round(net_income, 2),
         "expense": round(expense, 2),
         "deduct": round(deduct, 2),
         "consume": round(expense - deduct, 2),
         "balance": round(balance, 2),
         "rate": rate,
+        "realized_pnl": round(realized_pnl, 2),
+        "comprehensive_net": round(balance + realized_pnl, 2),
     }
 
 

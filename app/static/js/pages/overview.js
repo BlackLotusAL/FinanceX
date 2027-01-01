@@ -1,397 +1,518 @@
-// 总览页：净资产走势、最近 12 个月数字条、任意月账户明细占比 + 内嵌「记余额」抽屉
-import { get, post, put, del, qs, go, once, busyAttr, loadMeta } from '../api.js';
-import { esc, fmt, sgn, wan, cls, parseNum, today, monthLabel, monthAdd, mShort, cnMonth, dDot } from '../fmt.js';
-import { mainStrip, header, toast, fail, confirmBox } from '../ui.js';
+// 总览页：全貌 KPI（净资产 + 年度收支 + 储蓄率）+ 月度收支与结余 + 近 12 月 + 收入流向桑基图 + 消费结构 + 储蓄率走势
+import { get, qs, go } from '../api.js';
+import { esc, fmt, sgn, wan, cls } from '../fmt.js';
+import { header, customSelectHtml, bindCustomSelect, encodeTip, bindChartTips, bindDonutHover, fail } from '../ui.js';
+import { openImportDrawer } from '../drawers/import_drawer.js';
 
-let S = null;
-
-export async function render(root) {
-  const q = qs();
-  const m = /^\d{4}-\d{2}$/.test(q.month || '') ? q.month : '';
-  const data = await get(`/api/overview${m ? `?month=${m}` : ''}`);
-  S = { root, data, drawer: null };
-  draw();
-}
-
-async function reload(month = '') {
-  S.data = await get(`/api/overview${month ? `?month=${month}` : ''}`);
-  await loadMeta();
-  draw();
-}
-
-function draw() {
-  const d = S.data;
-  S.root.innerHTML = `<div class="pg">${mainStrip()}<div class="wrap">${header('overview')}
-${d.empty ? emptyView(d) : bodyView(d)}</div>${S.drawer ? drawerHtml() : ''}</div>`;
-  bind();
-}
-
-function emptyView(d) {
-  return `<main class="cols" style="padding-top:28px">
-<article class="main" style="gap:14px"><span class="kick">净资产</span>
-<h1 class="h1" style="font-size:52px;line-height:1.08">还没有记录过余额</h1>
-<p class="dek">每月记一次各账户余额，即可生成净资产走势。也可以先 <a href="#/import">导入账单</a>。</p></article>
-<aside class="side" style="gap:8px"><div class="sec"><b>记余额</b></div>
-<p style="margin:8px 0 0;font-size:15px;line-height:1.6">默认记录 <b>${monthLabel(d.default_month)}</b>。</p>
-<button type="button" class="btn pri" data-open-st="${d.default_month}" style="margin-top:12px;height:48px;font-size:15px">记余额</button></aside></main>`;
-}
-
-function bodyView(d) {
-  const det = d.detail;
-  const delta = d.prev ? det.net - d.prev.net : null;
-  const pct = d.prev && d.prev.net ? delta / Math.abs(d.prev.net) : null;
-  const ytd = d.base ? det.net - d.base.net : null;
-  const ytdPct = d.base && d.base.net ? ytd / Math.abs(d.base.net) : null;
-  const mname = cnMonth(d.month);
-  const head = delta === null
-    ? `净资产 ${wan(det.net)} 万元`
-    : `净资产 ${wan(det.net)} 万元，<br>${mname}${delta >= 0 ? '再添' : '减少'} ${wan(Math.abs(delta))} 万`;
-  const arrow = v => (v >= 0 ? '▲' : '▼');
-  const next = monthAdd(d.latest, 1);
-  const monthOpts = [...d.months].reverse().map(m =>
-    `<option value="${m}"${m === d.month ? ' selected' : ''}>${monthLabel(m)}</option>`
-  ).join('');
-
-  return `<main class="cols" style="gap:44px;padding-top:24px">
-<article class="main" style="gap:14px">
-<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px">
-<span class="kick">${monthLabel(d.month)}</span>
-<select data-pick-month class="ul" aria-label="切换快照月份" style="font-size:13px;font-weight:700">${monthOpts}</select>
-</div>
-<h1 class="h1" style="font-size:62px;line-height:1.06">${head}</h1>
-<div style="display:flex;flex-wrap:wrap;gap:6px 32px;align-items:baseline;font-size:13px;border-top:5px solid #141414;padding-top:12px">
-${delta === null ? '<span class="mut">上月无记录</span>' : `<span><span class="mut">较上月</span> <span class="${cls(delta)}" style="font-size:16px;font-weight:700">${arrow(delta)} ${wan(Math.abs(delta))} 万</span> <span class="mono ${cls(delta)}" style="font-size:12px">${pct === null ? '' : (pct >= 0 ? '+' : '−') + Math.abs(pct * 100).toFixed(2) + '%'}</span></span>`}
-${ytd === null ? '' : `<span><span class="mut">${d.month.slice(0, 4)} 年以来</span> <span class="${cls(ytd)}" style="font-size:16px;font-weight:700">${arrow(ytd)} ${wan(Math.abs(ytd))} 万</span> <span class="mono ${cls(ytd)}" style="font-size:12px">${ytdPct === null ? '' : (ytdPct >= 0 ? '+' : '−') + Math.abs(ytdPct * 100).toFixed(2) + '%'}</span> <span class="mut" style="font-size:12px">较 ${d.base.month.replace('-', '.')}</span></span>`}
-</div>
-<div class="sec" style="margin-top:20px"><b>净资产走势</b><span class="mono mut" style="font-size:12px">万元</span></div>
-${chart(d.series, d.month)}
-<div class="sec s3" style="margin-top:16px"><b>最近 12 个月</b><span class="mono mut" style="font-size:12px">万元</span></div>
-${last12(d.series, d.month)}
-</article>
-<aside class="side" style="gap:6px">
-<div class="sec"><b>${mShort(d.month)}快照</b><span class="mono" style="font-size:12px">${dDot(det.date)}</span></div>
-<p style="margin:6px 0 0;font-size:13px" class="mut">${det.accounts} 个账户${det.missing ? ` · ${det.missing} 格未填` : ''}</p>
-<div style="display:flex;gap:12px;align-items:center;margin-top:10px">
-<button type="button" class="btn pri" data-open-st="${d.default_month}" style="flex:1;height:46px;font-size:14px">记余额</button>
-<button type="button" class="lk" data-open-st="${d.month}">修改 ${mShort(d.month)}</button>
-</div>
-<div class="sec s3" style="margin-top:26px"><b>账户明细</b><span class="mono mut" style="font-size:12px">较上月</span></div>
-${det.items.map(it => {
-    const sharePct = it.share > 0 ? (it.share * 100).toFixed(1) + '%' : '';
-    return `<div class="acc-row">
-<span style="min-width:0"><b>${esc(it.name)}</b>${it.note ? ` <span class="mut" style="font-size:12px">${esc(it.note)}</span>` : ''}${sharePct ? `<div class="bar"><i style="width:${Math.min(100, it.share * 100).toFixed(1)}%"></i></div>` : ''}</span>
-<span class="mono${it.balance !== null && it.balance < 0 ? ' dn' : ''}" style="text-align:right;font-size:14px;font-weight:600">${it.balance === null ? '<span class="mut">未填</span>' : fmt(it.balance)}</span>
-<span class="mono ${it.delta === null ? 'mut' : cls(it.delta)}" style="text-align:right;font-size:12px">${it.delta === null ? (sharePct || '—') : sgn(it.delta, 0)}</span>
-</div>`;
-  }).join('') || '<div class="empty">暂无账户记录。</div>'}
-<div style="display:grid;grid-template-columns:minmax(0,1fr) auto;padding:12px 0;border-bottom:4px double #141414;font-weight:700"><span>净资产</span><span class="num" style="font-size:22px">¥ ${fmt(det.net)}</span></div>
-</aside></main>`;
-}
-
+const PALETTE = ['#141414', '#24399A', '#1B7A3E', '#7A6F5D', '#B3261E', '#5E7188', '#9A8C78', '#B8B3A8'];
 const STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 10];
+const ROLE_COLOR = {
+  income: '#1B7A3E',
+  hub: '#141414',
+  deduct: '#7A6F5D',
+  consume: '#B3261E',
+  invest: '#24399A',
+  save: '#2D6A4F',
+  deficit: '#9A8C78',
+};
+
 function niceStep(v) {
-  if (v <= 0) return 2500;
+  if (v <= 0) return 5000;
   const mag = 10 ** Math.floor(Math.log10(v));
   for (const s of STEPS) if (s * mag >= v) return s * mag;
   return 10 * mag;
 }
 
-function chart(series, activeMonth) {
-  const n = series.length;
-  let hi = 0, lo = 0;
-  for (const s of series) {
-    if (s.net === null) continue;
-    hi = Math.max(hi, s.net * 1.05);
-    lo = Math.min(lo, s.net * 1.05);
+let S = null;
+
+export async function render(root) {
+  const q = qs();
+  const y = /^\d{4}$/.test(q.year || '') ? q.year : '';
+  const [d, bs] = await Promise.all([
+    get(`/api/overview${y ? `?year=${y}` : ''}`),
+    get(`/api/balance-sheet${y ? `?year=${y}` : ''}`),
+  ]);
+  let sk = null;
+  let skMode = '';
+  if (!d.empty) {
+    const salMonths = d.monthly.filter(m => m.rate !== null);
+    const incMonths = d.monthly.filter(m => m.income > 0.01);
+    const defaultMonth = salMonths.length
+      ? salMonths[salMonths.length - 1].month
+      : (incMonths.length ? incMonths[incMonths.length - 1].month : '');
+    skMode = defaultMonth || 'year';
+    sk = await get(defaultMonth ? `/api/sankey?month=${defaultMonth}` : `/api/sankey?year=${d.year}`);
   }
-  const step = niceStep((hi - lo) / 4);
-  const top = Math.max(step, Math.ceil(hi / step - 1e-9) * step);
-  const bottom = lo < 0 ? -Math.ceil(-lo / step - 1e-9) * step : 0;
-  const W = 1000, H = 260;
-  const x = i => (n === 1 ? W / 2 : (i * W) / (n - 1));
-  const y = v => H - ((v - bottom) / (top - bottom)) * H;
+  S = { root, d, bs, sk, skMode };
+  draw();
+}
 
-  const ticks = [];
-  for (let v = bottom; v <= top + step / 2; v += step) ticks.push(Math.round(v * 100) / 100);
-  let svg = '';
-  for (const v of ticks) {
-    if (v === bottom || v === top) continue;
-    svg += v === 0
-      ? `<line x1="0" y1="${y(0).toFixed(1)}" x2="${W}" y2="${y(0).toFixed(1)}" stroke="#141414" stroke-width="1" vector-effect="non-scaling-stroke"></line>`
-      : `<line x1="0" y1="${y(v).toFixed(1)}" x2="${W}" y2="${y(v).toFixed(1)}" stroke="#8A877F" stroke-width="1" stroke-dasharray="1 3" vector-effect="non-scaling-stroke"></line>`;
-  }
+function draw() {
+  const { root, d, bs } = S;
+  const yearOpts = d.years.map(v => ({ value: v, label: `${v} 年` }));
+  const right = d.empty ? '' : customSelectHtml('year', yearOpts, d.year, '选择年份', true, true);
+  root.innerHTML = `<div class="pg"><div class="wrap">${header('overview', right)}
+${d.empty ? emptyView() : dashboardView(d, bs, S.sk, S.skMode)}
+</div></div>`;
 
-  const segs = [];
-  let cur = [];
-  series.forEach((s, i) => { if (s.net !== null) cur.push(i); else { if (cur.length) segs.push(cur); cur = []; } });
-  if (cur.length) segs.push(cur);
+  bindCustomSelect(root, 'year', v => go(`#/overview?year=${v}`));
+  root.querySelector('#ov-empty-imp')?.addEventListener('click', () => {
+    openImportDrawer({ onImported: () => render(root) });
+  });
+  bindSankey(root);
+  bindChartTips(root);
+  bindDonutHover(root);
+}
 
-  const y0 = y(0).toFixed(1);
-  for (const seg of segs) {
-    const pts = seg.length === 1 ? [{ i: seg[0], dx: -8 }, { i: seg[0], dx: 8 }] : seg.map(i => ({ i, dx: 0 }));
-    const px = p => (x(p.i) + p.dx).toFixed(1);
-    const topPts = pts.map(p => `${px(p)},${y(series[p.i].net).toFixed(1)}`);
-    const basePts = pts.map(p => `${px(p)},${y0}`).reverse();
-    svg += `<polygon points="${[...topPts, ...basePts].join(' ')}" fill="#141414" fill-opacity="0.14"></polygon>`;
-    svg += `<polyline points="${topPts.join(' ')}" fill="none" stroke="#141414" stroke-width="2" vector-effect="non-scaling-stroke"></polyline>`;
-  }
-  svg += `<line x1="0" y1="${H - 0.5}" x2="${W}" y2="${H - 0.5}" stroke="#141414" stroke-width="2" vector-effect="non-scaling-stroke"></line>`;
+function emptyView() {
+  return `<div class="card" style="padding:40px 28px;align-items:flex-start">
+<h2 class="h1" style="font-size:26px">还没有记账记录</h2>
+<button type="button" class="btn pri" id="ov-empty-imp" style="margin-top:6px">导入账单</button>
+</div>`;
+}
 
-  // 高亮当前选中月份竖线
-  const ai = series.findIndex(s => s.month === activeMonth && s.net !== null);
-  if (ai >= 0) {
-    const ax = x(ai).toFixed(1);
-    svg += `<line x1="${ax}" y1="0" x2="${ax}" y2="${H}" stroke="#24399A" stroke-width="1.5" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"></line>`;
-  }
+function execKpiRow(t, bs) {
+  const nw = bs?.summary?.net_worth ?? null;
+  const ytd = bs?.summary?.ytd_delta ?? null;
+  const ytdPct = bs?.summary?.ytd_pct ?? null;
+  const nwSub = ytd !== null
+    ? `<span class="sub">年内 <b class="mono ${cls(ytd)}">${sgn(ytd, 0)}</b>${ytdPct !== null ? ` (${ytdPct >= 0 ? '+' : ''}${(ytdPct * 100).toFixed(1)}%)` : ''}</span>`
+    : '';
+  const expSub = Math.abs(t.deduct || 0) > 0.005
+    ? `<span class="sub">减扣 <b class="mono">${fmt(t.deduct, 0)}</b> · 消费 <b class="mono">${fmt(t.consume, 0)}</b></span>`
+    : '';
+  const rate = t.rate !== null && t.rate !== undefined ? `${(t.rate * 100).toFixed(1)}%` : '<span class="mut">—</span>';
 
-  const big = Math.max(top, -bottom) >= 400000;
-  const yl = ticks.filter(v => v !== bottom || bottom < 0).map(v =>
-    `<span class="mut mono" style="position:absolute;right:0;top:calc(${(100 * (top - v) / (top - bottom)).toFixed(2)}% - 9px);font-size:12px">${v < 0 ? '−' : ''}${fmt(Math.abs(v) / 10000, big ? 0 : 1)} 万</span>`
-  ).join('');
+  return `<div class="kpi-row">
+<a class="kpi" href="#/trading?year=${esc(bs?.year || '')}" style="text-decoration:none;color:inherit"><span class="l">净资产</span><span class="v up">${nw !== null && nw > 0 ? `¥${fmt(nw, 0)}` : '—'}</span>${nwSub}</a>
+<div class="kpi"><span class="l">年度收入</span><span class="v">${fmt(t.income, 0)}</span></div>
+<div class="kpi"><span class="l">年度支出</span><span class="v">${fmt(t.expense, 0)}</span>${expSub}</div>
+<div class="kpi"><span class="l">储蓄率</span><span class="v">${rate}</span></div>
+</div>`;
+}
 
-  const gaps = [];
-  series.forEach((s, i) => { if (s.net === null) gaps.push(i); });
-  const gapGroups = [];
-  gaps.forEach(i => { const last = gapGroups[gapGroups.length - 1]; if (last && last[last.length - 1] === i - 1) last.push(i); else gapGroups.push([i]); });
-  const gl = gapGroups.slice(0, 6).map(g => {
-    const mid = (g[0] + g[g.length - 1]) / 2;
-    const lbl = g.length === 1 ? `${series[g[0]].month.slice(2).replace('-', '.')} 未盘点` : `${series[g[0]].month.slice(2).replace('-', '.')}–${series[g[g.length - 1]].month.slice(2).replace('-', '.')} 未盘点`;
-    return `<span style="position:absolute;left:calc((100% - 56px) * ${(n === 1 ? 0.5 : mid / (n - 1)).toFixed(4)});top:46%;transform:translateX(-50%);font-size:12px;background:#E9E7E1;padding:2px 4px;border:1px dashed #141414;white-space:nowrap">${lbl}</span>`;
-  }).join('');
+function dashboardView(d, bs, sk, skMode) {
+  return `${execKpiRow(d.total, bs)}
+<div style="display:flex;flex-direction:column;gap:20px;margin-top:20px">
+<section class="card">
+<div class="card-hd">
+<b>月度收支与结余</b>
+<div class="legend">
+<span><i style="background:#141414"></i>收入</span>
+<span><i style="background:#B5B0A5"></i>支出</span>
+<span><i style="background:#24399A;border-radius:50%"></i>结余</span>
+</div>
+</div>
+${comboChart(d.monthly)}
+</section>
+<section>
+<div class="sec s3" style="margin-bottom:10px"><b>最近 12 个月</b></div>
+${recent12(d.recent_12)}
+</section>
+<section class="card" id="sankey-card">
+${sankeyCardInner(sk, skMode, d.year)}
+</section>
+<div class="chart-grid">
+<section class="card">
+<div class="card-hd"><b>消费结构</b></div>
+${donutChart(d.consume_breakdown, d.total.consume, d.year)}
+</section>
+<section class="card">
+<div class="card-hd"><b>储蓄率走势</b></div>
+${rateChart(d.monthly, d.total.rate)}
+</section>
+</div>
+</div>`;
+}
 
-  const xl = [];
-  series.forEach((s, i) => {
-    const mm = s.month.slice(5);
-    if (i === 0 || i === n - 1 || ((mm === '01' || mm === '07') && i > 1 && i < n - 2)) {
-      const left = n === 1 ? 50 : (i / (n - 1)) * 100;
-      const tr = i === 0 ? '0' : i === n - 1 ? '-100%' : '-50%';
-      xl.push(`<span style="position:absolute;left:${left.toFixed(2)}%;transform:translateX(${tr});font-size:12px" class="mono mut">${s.month.replace('-', '.')}</span>`);
+// ---------- 月度收入流向桑基图（4 列纯原生 SVG） ----------
+
+function sankeyCardInner(sk, skMode, year) {
+  if (!sk) return '';
+  const opts = [
+    { value: 'year', label: `${year} 年全年` },
+    ...(sk.months || []).slice().reverse().map(m => ({
+      value: m,
+      label: `${+m.slice(0, 4)} 年 ${+m.slice(5, 7)} 月`,
+    })),
+  ];
+
+  return `<div class="card-hd">
+<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+<b>月度收入流向</b>
+${customSelectHtml('sk-month', opts, skMode, '选择月份', true)}
+</div>
+<div class="legend">
+<span><i style="background:${ROLE_COLOR.income}"></i>收入</span>
+<span><i style="background:${ROLE_COLOR.deduct}"></i>工资减扣</span>
+<span><i style="background:${ROLE_COLOR.consume}"></i>日常消费</span>
+<span><i style="background:${ROLE_COLOR.invest}"></i>投资净入金</span>
+<span><i style="background:${ROLE_COLOR.save}"></i>现金留存</span>
+</div>
+</div>
+<div class="sk-info" id="sk-info"></div>
+${sk.empty ? '<div class="empty" style="padding:28px 0">该周期暂无数据。</div>' : sankeySvg(sk)}`;
+}
+
+function sankeySvg(sk) {
+  const nodes = sk.nodes || [];
+  const links = sk.links || [];
+  const W = 1120;
+  const padT = 24, padB = 20;
+  const nodeW = 14;
+  const colX = [184, 430, 656, 892];
+
+  const cols = [[], [], [], []];
+  for (const n of nodes) cols[n.col].push(n);
+
+  const maxNodes = Math.max(...cols.map(c => c.length), 1);
+  const gap = 14;
+  const minNodeH = 10;
+  const H = Math.max(360, maxNodes * 32 + padT + padB);
+  const innerH = H - padT - padB;
+
+  const hubVal = Math.max(...cols.map(c => c.reduce((a, n) => a + n.value, 0)), 1);
+  const maxGapSpace = Math.max(...cols.map(c => Math.max(0, c.length - 1) * gap));
+  const scale = Math.max(0.0001, (innerH - maxGapSpace) / hubVal);
+
+  const pos = {};
+  cols.forEach((list, cIdx) => {
+    const rawH = list.map(n => Math.max(minNodeH, n.value * scale));
+    const gapsTotal = Math.max(0, list.length - 1) * gap;
+    const sumH = rawH.reduce((a, b) => a + b, 0);
+    const availH = Math.max(list.length * 8, innerH - gapsTotal);
+    const shrink = sumH > availH ? availH / sumH : 1;
+    const adjH = rawH.map(h => Math.max(6, h * shrink));
+    const usedH = adjH.reduce((a, b) => a + b, 0) + gapsTotal;
+    let y = padT + (innerH - usedH) / 2;
+    list.forEach((n, i) => {
+      pos[n.id] = {
+        ...n,
+        x: colX[cIdx],
+        y,
+        h: adjH[i],
+        outOff: 0,
+        inOff: 0,
+        lblY: y + adjH[i] / 2,
+        twoLine: adjH[i] >= 26,
+      };
+      y += adjH[i] + gap;
+    });
+
+    const colNodes = list.map(n => pos[n.id]);
+    for (let i = 1; i < colNodes.length; i++) {
+      const prev = colNodes[i - 1], cur = colNodes[i];
+      const minSep = (prev.twoLine ? 16 : 9) + (cur.twoLine ? 16 : 9);
+      if (cur.lblY - prev.lblY < minSep) cur.lblY = prev.lblY + minSep;
+    }
+    if (colNodes.length) {
+      const maxY = H - padB + 4;
+      const overflow = colNodes[colNodes.length - 1].lblY - maxY;
+      if (overflow > 0) {
+        colNodes[colNodes.length - 1].lblY -= overflow;
+        for (let i = colNodes.length - 2; i >= 0; i--) {
+          const cur = colNodes[i], nxt = colNodes[i + 1];
+          const minSep = (cur.twoLine ? 16 : 9) + (nxt.twoLine ? 16 : 9);
+          if (nxt.lblY - cur.lblY < minSep) cur.lblY = nxt.lblY - minSep;
+        }
+      }
     }
   });
-  return `<div style="position:relative;height:${H}px;margin-top:8px">
-<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(series[0].month)} 至 ${esc(series[n - 1].month)} 净资产走势" style="width:calc(100% - 56px);display:block">${svg}</svg>
-${yl}${gl}</div>
-<div style="position:relative;height:22px;margin-right:56px">${xl.join('')}</div>`;
+
+  const orderedLinks = [...links].sort((a, b) => {
+    const sa = pos[a.source], sb = pos[b.source];
+    const ta = pos[a.target], tb = pos[b.target];
+    return (sa.col - sb.col) || (sa.y - sb.y) || (ta.y - tb.y);
+  });
+
+  let linkSvg = '';
+  for (const l of orderedLinks) {
+    const s = pos[l.source], t = pos[l.target];
+    if (!s || !t) continue;
+    const sh = Math.max(1.5, (l.value / Math.max(s.value, 1e-6)) * s.h);
+    const th = Math.max(1.5, (l.value / Math.max(t.value, 1e-6)) * t.h);
+    const y0 = s.y + s.outOff;
+    const y1 = t.y + t.inOff;
+    s.outOff += sh;
+    t.inOff += th;
+
+    const x0 = s.x + nodeW;
+    const x1 = t.x;
+    const xm = (x0 + x1) / 2;
+    const color = ROLE_COLOR[l.role] || '#55524B';
+    const dPath = `M ${x0.toFixed(1)} ${y0.toFixed(1)} `
+      + `C ${xm.toFixed(1)} ${y0.toFixed(1)}, ${xm.toFixed(1)} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)} `
+      + `L ${x1.toFixed(1)} ${(y1 + th).toFixed(1)} `
+      + `C ${xm.toFixed(1)} ${(y1 + th).toFixed(1)}, ${xm.toFixed(1)} ${(y0 + sh).toFixed(1)}, ${x0.toFixed(1)} ${(y0 + sh).toFixed(1)} Z`;
+    const pct = (l.value / hubVal * 100).toFixed(1);
+    const tip = `${s.label} → ${t.label}：¥${fmt(l.value, 0)}（${pct}%）`;
+    linkSvg += `<path class="sk-link" data-src="${esc(l.source)}" data-dst="${esc(l.target)}" data-tip="${esc(tip)}" d="${dPath}" fill="${color}" fill-opacity="0.28"><title>${esc(tip)}</title></path>`;
+  }
+
+  let nodeSvg = '';
+  for (const n of Object.values(pos)) {
+    const color = ROLE_COLOR[n.role] || '#141414';
+    const pct = (n.pct * 100).toFixed(1);
+    const tip = `${n.label}：¥${fmt(n.value, 0)}（占当期可用资金 ${pct}%）`;
+    const cy = n.lblY;
+    const amtTxt = n.value >= 10000 ? `¥${wan(n.value, 2)}万` : `¥${fmt(n.value, 0)}`;
+    const shortName = n.label.length > 13 ? `${n.label.slice(0, 12)}…` : n.label;
+
+    let lbl = '';
+    if (n.col === 0) {
+      const tx = (n.x - 8).toFixed(1);
+      lbl = n.twoLine
+        ? `<text x="${tx}" y="${(cy - 2).toFixed(1)}" text-anchor="end" font-size="12" font-weight="700" fill="#141414">${esc(shortName)}</text>`
+          + `<text x="${tx}" y="${(cy + 12).toFixed(1)}" text-anchor="end" font-size="11" fill="#55524B" font-family="var(--f-mono)">${amtTxt} · ${pct}%</text>`
+        : `<text x="${tx}" y="${(cy + 4).toFixed(1)}" text-anchor="end" font-size="11.5" fill="#141414"><tspan font-weight="700">${esc(shortName)}</tspan> <tspan fill="#55524B" font-family="var(--f-mono)">${amtTxt}</tspan></text>`;
+    } else if (n.col === 3) {
+      const tx = (n.x + nodeW + 8).toFixed(1);
+      lbl = n.twoLine
+        ? `<text x="${tx}" y="${(cy - 2).toFixed(1)}" text-anchor="start" font-size="12" font-weight="700" fill="#141414">${esc(shortName)}</text>`
+          + `<text x="${tx}" y="${(cy + 12).toFixed(1)}" text-anchor="start" font-size="11" fill="#55524B" font-family="var(--f-mono)">${amtTxt} · ${pct}%</text>`
+        : `<text x="${tx}" y="${(cy + 4).toFixed(1)}" text-anchor="start" font-size="11.5" fill="#141414"><tspan font-weight="700">${esc(shortName)}</tspan> <tspan fill="#55524B" font-family="var(--f-mono)">${amtTxt} (${pct}%)</tspan></text>`;
+    } else if (n.col === 1) {
+      const tx = (n.x + nodeW / 2).toFixed(1);
+      const ty = Math.max(14, n.y - 7).toFixed(1);
+      lbl = `<text x="${tx}" y="${ty}" text-anchor="middle" font-size="12" font-weight="700" fill="#141414">${esc(n.label)} ${amtTxt}</text>`;
+    } else {
+      const tx = (n.x + nodeW + 8).toFixed(1);
+      lbl = n.twoLine
+        ? `<text x="${tx}" y="${(cy - 2).toFixed(1)}" text-anchor="start" font-size="12" font-weight="700" fill="#141414">${esc(shortName)}</text>`
+          + `<text x="${tx}" y="${(cy + 12).toFixed(1)}" text-anchor="start" font-size="11" fill="#55524B" font-family="var(--f-mono)">${amtTxt} · ${pct}%</text>`
+        : `<text x="${tx}" y="${(cy + 4).toFixed(1)}" text-anchor="start" font-size="11.5" fill="#141414"><tspan font-weight="700">${esc(shortName)}</tspan> <tspan fill="#55524B" font-family="var(--f-mono)">${amtTxt}</tspan></text>`;
+    }
+
+    const inner = `<rect x="${n.x.toFixed(1)}" y="${n.y.toFixed(1)}" width="${nodeW}" height="${n.h.toFixed(1)}" fill="${color}" rx="1"><title>${esc(tip)}</title></rect>${lbl}`;
+    if (n.href) {
+      nodeSvg += `<a class="sk-node" data-nid="${esc(n.id)}" data-tip="${esc(tip)}" href="${esc(n.href)}">${inner}</a>`;
+    } else {
+      nodeSvg += `<g class="sk-node" data-nid="${esc(n.id)}" data-tip="${esc(tip)}">${inner}</g>`;
+    }
+  }
+
+  return `<div class="sk-wrap"><svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="月度收入流向桑基图">${linkSvg}${nodeSvg}</svg></div>`;
 }
 
-function last12(series, activeMonth) {
-  const tail = series.slice(-12);
-  const cells = tail.map((s, k) => {
-    const idx = series.length - tail.length + k;
-    const prev = idx > 0 ? series[idx - 1] : null;
-    const d = s.net !== null && prev && prev.net !== null ? s.net - prev.net : null;
-    const has = s.net !== null;
-    const on = s.month === activeMonth;
-    const inner = `<span class="mono mut" style="font-size:12px">${s.month.slice(2).replace('-', '.')}</span>
-<span class="num" style="font-size:${k === tail.length - 1 ? 18 : 16}px">${!has ? '<span class="mut">—</span>' : wan(s.net)}</span>
-<span class="mono ${d === null ? 'mut' : cls(d)}" style="font-size:12px">${d === null ? (!has ? '未盘点' : '—') : (d >= 0 ? '+' : '−') + wan(Math.abs(d))}</span>`;
-    return has
-      ? `<button type="button" class="mcell pick${on ? ' on' : ''}" data-pick="${s.month}">${inner}</button>`
+function bindSankey(root) {
+  const card = root.querySelector('#sankey-card');
+  if (!card) return;
+
+  bindCustomSelect(card, 'sk-month', async val => {
+    S.skMode = val;
+    try {
+      S.sk = await get(val === 'year' ? `/api/sankey?year=${S.d.year}` : `/api/sankey?month=${val}`);
+      card.innerHTML = sankeyCardInner(S.sk, S.skMode, S.d.year);
+      bindSankey(root);
+    } catch (err) { fail(err); }
+  });
+
+  const info = card.querySelector('#sk-info');
+  const defaultInfo = info ? info.innerHTML : '';
+  const allLinks = [...card.querySelectorAll('.sk-link')];
+  const allNodes = [...card.querySelectorAll('.sk-node')];
+
+  const reset = () => {
+    allLinks.forEach(el => { el.classList.remove('sk-dim', 'sk-hi'); });
+    allNodes.forEach(el => { el.classList.remove('sk-dim'); });
+    if (info) info.innerHTML = defaultInfo;
+  };
+
+  allLinks.forEach(l => {
+    l.addEventListener('mouseenter', () => {
+      const s = l.dataset.src, d = l.dataset.dst;
+      allLinks.forEach(x => x.classList.toggle('sk-dim', x !== l));
+      l.classList.add('sk-hi');
+      allNodes.forEach(n => n.classList.toggle('sk-dim', n.dataset.nid !== s && n.dataset.nid !== d));
+      if (info) info.innerHTML = `<b>${esc(l.dataset.tip)}</b>`;
+    });
+    l.addEventListener('mouseleave', reset);
+  });
+
+  allNodes.forEach(n => {
+    n.addEventListener('mouseenter', () => {
+      const id = n.dataset.nid;
+      const connectedNodes = new Set([id]);
+      const connectedLinks = new Set();
+      allLinks.forEach(l => {
+        if (l.dataset.src === id || l.dataset.dst === id) {
+          connectedLinks.add(l);
+          connectedNodes.add(l.dataset.src);
+          connectedNodes.add(l.dataset.dst);
+        }
+      });
+      allLinks.forEach(l => {
+        const hit = connectedLinks.has(l);
+        l.classList.toggle('sk-dim', !hit);
+        l.classList.toggle('sk-hi', hit);
+      });
+      allNodes.forEach(x => x.classList.toggle('sk-dim', !connectedNodes.has(x.dataset.nid)));
+      if (info) info.innerHTML = `<b>${esc(n.dataset.tip)}</b>`;
+    });
+    n.addEventListener('mouseleave', reset);
+  });
+}
+
+// ---------- 收支与储蓄核心图表 ----------
+
+function comboChart(monthly) {
+  let hi = 0, lo = 0;
+  for (const m of monthly) {
+    hi = Math.max(hi, m.income, m.expense, m.balance);
+    lo = Math.min(lo, m.balance, 0);
+  }
+  const step = niceStep((hi - lo) / 4);
+  const top = Math.max(step, Math.ceil((hi * 1.06) / step - 1e-9) * step);
+  const bottom = lo < 0 ? -Math.ceil((-lo * 1.08) / step - 1e-9) * step : 0;
+  const W = 1080, H = 260, padL = 56, padR = 16, padT = 14, padB = 26;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const slot = plotW / 12;
+  const y = v => padT + ((top - v) / (top - bottom)) * plotH;
+  const y0 = y(0);
+
+  let svg = '';
+  const ticks = [];
+  for (let v = bottom; v <= top + step / 2; v += step) ticks.push(Math.round(v * 100) / 100);
+  for (const v of ticks) {
+    const yy = y(v).toFixed(1);
+    const isZero = Math.abs(v) < 1e-6;
+    svg += `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="${isZero ? '#141414' : '#CFCBC2'}" stroke-width="${isZero ? 1.5 : 1}"${isZero ? '' : ' stroke-dasharray="2 3"'}></line>`;
+    const lbl = Math.abs(v) >= 10000 ? `${v < 0 ? '−' : ''}${fmt(Math.abs(v) / 10000, top >= 100000 ? 0 : 1)}万` : fmt(v, 0);
+    svg += `<text x="${padL - 8}" y="${(+yy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#55524B" font-family="var(--f-mono)">${lbl}</text>`;
+  }
+
+  const linePts = [];
+  monthly.forEach((m, i) => {
+    const cx = padL + (i + 0.5) * slot;
+    const bw = Math.min(20, slot * 0.27);
+    if (m.has_data) {
+      const incH = Math.max(0, y0 - y(m.income));
+      const expH = Math.max(0, y0 - y(m.expense));
+      const tipRows = [
+        { k: '收入', v: `¥${fmt(m.income, 0)}` },
+        { k: '支出', v: `¥${fmt(m.expense, 0)}` },
+        { k: '结余', v: sgn(m.balance, 0), c: m.balance >= 0 ? 'up' : 'dn' },
+      ];
+      if (m.rate !== null && m.rate !== undefined) {
+        tipRows.push({ k: '储蓄率', v: `${(m.rate * 100).toFixed(1)}%` });
+      }
+      const ctip = encodeTip(`${m.month.slice(0, 4)} 年 ${m.m} 月`, tipRows);
+      svg += `<a href="#/bills/${m.month}" aria-label="${m.month} 收支">`;
+      if (incH > 0.3) svg += `<rect x="${(cx - bw - 2).toFixed(1)}" y="${y(m.income).toFixed(1)}" width="${bw.toFixed(1)}" height="${incH.toFixed(1)}" fill="#141414"></rect>`;
+      if (expH > 0.3) svg += `<rect x="${(cx + 2).toFixed(1)}" y="${y(m.expense).toFixed(1)}" width="${bw.toFixed(1)}" height="${expH.toFixed(1)}" fill="#B5B0A5"></rect>`;
+      svg += `<rect class="chart-hit" data-ctip="${ctip}" x="${(cx - slot * 0.48).toFixed(1)}" y="${padT}" width="${(slot * 0.96).toFixed(1)}" height="${plotH}"></rect>`;
+      svg += `</a>`;
+      linePts.push({ cx, cy: y(m.balance), m, ctip });
+    }
+    svg += `<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="${m.has_data ? '#141414' : '#8A877F'}" font-family="var(--f-mono)">${m.m}月</text>`;
+  });
+
+  if (linePts.length > 1) {
+    svg += `<polyline points="${linePts.map(p => `${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(' ')}" fill="none" stroke="#24399A" stroke-width="2.2" pointer-events="none"></polyline>`;
+  }
+  for (const p of linePts) {
+    svg += `<a href="#/bills/${p.m.month}"><circle cx="${p.cx.toFixed(1)}" cy="${p.cy.toFixed(1)}" r="4" fill="#F3F1EC" stroke="#24399A" stroke-width="2.2" data-ctip="${p.ctip}"></circle></a>`;
+  }
+
+  return `<div class="scroll"><svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:640px;height:auto;display:block" role="img" aria-label="月度收支与结余趋势图">${svg}</svg></div>`;
+}
+
+function donutChart(items, consumeTotal, year) {
+  const pos = items.filter(x => x.amount > 0);
+  if (!pos.length) return `<div class="empty" style="padding:28px 0">暂无消费支出记录。</div>`;
+
+  const R = 68, C = 2 * Math.PI * R;
+  let offset = 0;
+  let segs = '';
+  pos.forEach((it, idx) => {
+    const len = it.share * C;
+    const color = PALETTE[idx % PALETTE.length];
+    const ctip = encodeTip(it.name, [
+      { k: '金额', v: `¥${fmt(it.amount, 0)}` },
+      { k: '占比', v: `${(it.share * 100).toFixed(1)}%` },
+    ]);
+    segs += `<circle class="donut-arc" data-seg="${idx}" data-ctip="${ctip}" cx="90" cy="90" r="${R}" fill="none" stroke="${color}" stroke-width="24" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 90 90)"></circle>`;
+    offset += len;
+  });
+
+  const centerVal = consumeTotal >= 10000 ? `${wan(consumeTotal, 1)}万` : fmt(consumeTotal, 0);
+  const svg = `<svg width="180" height="180" viewBox="0 0 180 180" style="flex:none" role="img" aria-label="消费分类占比环形图">
+<circle cx="90" cy="90" r="${R}" fill="none" stroke="#DCD8CF" stroke-width="24"></circle>
+${segs}
+<text x="90" y="86" text-anchor="middle" font-size="11" fill="#55524B">消费支出</text>
+<text x="90" y="106" text-anchor="middle" font-size="18" font-weight="700" fill="#141414" font-family="var(--f-serif)">${centerVal}</text>
+</svg>`;
+
+  const list = pos.map((it, idx) => {
+    const color = PALETTE[idx % PALETTE.length];
+    const pct = (it.share * 100).toFixed(1);
+    return `<a class="drow" data-seg="${idx}" href="#/is?year=${esc(year)}">
+<i style="background:${color}"></i>
+<span>${esc(it.name)}</span>
+<span class="mono" style="text-align:right">${fmt(it.amount, 0)}</span>
+<span class="mono mut" style="text-align:right;font-size:12px">${pct}%</span>
+<span class="dbar"><b style="width:${Math.min(100, it.share * 100).toFixed(1)}%;background:${color}"></b></span>
+</a>`;
+  }).join('');
+
+  return `<div class="donut-wrap">${svg}<div class="donut-list">${list}</div></div>`;
+}
+
+function rateChart(monthly, avgRate) {
+  const pts = monthly.filter(m => m.rate !== null);
+  if (!pts.length) return `<div class="empty" style="padding:28px 0">暂无含工资收入月份，无法绘制储蓄率。</div>`;
+
+  const W = 520, H = 200, padL = 44, padR = 16, padT = 22, padB = 26;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const vals = pts.map(p => p.rate * 100);
+  const hi = Math.max(80, Math.ceil(Math.max(...vals, 0) / 20) * 20);
+  const lo = Math.min(0, Math.floor(Math.min(...vals, 0) / 20) * 20);
+  const x = m => padL + ((m - 0.5) / 12) * plotW;
+  const y = v => padT + ((hi - v) / (hi - lo)) * plotH;
+
+  let svg = '';
+  for (let v = lo; v <= hi; v += 20) {
+    const yy = y(v).toFixed(1);
+    svg += `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="${v === 0 ? '#141414' : '#CFCBC2'}" stroke-width="1"${v === 0 ? '' : ' stroke-dasharray="2 3"'}></line>`;
+    svg += `<text x="${padL - 6}" y="${(+yy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#55524B" font-family="var(--f-mono)">${v}%</text>`;
+  }
+
+  if (avgRate !== null) {
+    const ay = y(avgRate * 100).toFixed(1);
+    svg += `<line x1="${padL}" y1="${ay}" x2="${W - padR}" y2="${ay}" stroke="#1B7A3E" stroke-width="1.2" stroke-dasharray="4 3"></line>`;
+  }
+
+  const coords = pts.map(p => ({ cx: x(p.m), cy: y(p.rate * 100), p }));
+  if (coords.length > 1) {
+    const area = [...coords.map(c => `${c.cx.toFixed(1)},${c.cy.toFixed(1)}`), `${coords[coords.length - 1].cx.toFixed(1)},${y(0).toFixed(1)}`, `${coords[0].cx.toFixed(1)},${y(0).toFixed(1)}`];
+    svg += `<polygon points="${area.join(' ')}" fill="#24399A" fill-opacity="0.10"></polygon>`;
+    svg += `<polyline points="${coords.map(c => `${c.cx.toFixed(1)},${c.cy.toFixed(1)}`).join(' ')}" fill="none" stroke="#24399A" stroke-width="2.2"></polyline>`;
+  }
+  for (const c of coords) {
+    const pct = (c.p.rate * 100).toFixed(0) + '%';
+    const ctip = encodeTip(`${c.p.month.slice(0, 4)} 年 ${c.p.m} 月`, [
+      { k: '储蓄率', v: `${(c.p.rate * 100).toFixed(1)}%`, c: 'up' },
+      { k: '经营结余', v: sgn(c.p.balance, 0), c: c.p.balance >= 0 ? 'up' : 'dn' },
+      { k: '消费支出', v: `¥${fmt(c.p.consume, 0)}` },
+    ]);
+    const sw = plotW / 12;
+    svg += `<a href="#/bills/${c.p.month}"><rect class="chart-hit" data-ctip="${ctip}" x="${(c.cx - sw * 0.45).toFixed(1)}" y="${padT}" width="${(sw * 0.9).toFixed(1)}" height="${plotH}"></rect><circle cx="${c.cx.toFixed(1)}" cy="${c.cy.toFixed(1)}" r="4" fill="#F3F1EC" stroke="#24399A" stroke-width="2" data-ctip="${ctip}"></circle></a>`;
+    svg += `<text x="${c.cx.toFixed(1)}" y="${(c.cy - 8).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#141414" font-family="var(--f-mono)" pointer-events="none">${pct}</text>`;
+  }
+  for (let m = 1; m <= 12; m++) {
+    svg += `<text x="${x(m).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#55524B" font-family="var(--f-mono)">${m}</text>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="储蓄率走势图">${svg}</svg>`;
+}
+
+function recent12(list) {
+  const cells = list.map(m => {
+    const inner = `<span class="mono mut" style="font-size:11.5px">${m.month.slice(2).replace('-', '.')}</span>
+<span class="num ${m.has_data ? cls(m.balance) : 'mut'}" style="font-size:16px">${m.has_data ? sgn(m.balance, 0) : '—'}</span>
+<span class="mono mut" style="font-size:11px">${m.rate !== null ? `储蓄 ${(m.rate * 100).toFixed(0)}%` : (m.has_data ? `支 ${fmt(m.expense, 0)}` : '无记录')}</span>`;
+    return m.has_data
+      ? `<a class="mcell" href="#/bills/${m.month}">${inner}</a>`
       : `<div class="mcell">${inner}</div>`;
   }).join('');
-  return `<div class="scroll"><div class="mgrid" style="grid-template-columns:repeat(${tail.length},minmax(68px,1fr));min-width:${tail.length * 68}px">${cells}</div></div>`;
-}
-
-// ---------- 内嵌「记余额」抽屉 ----------
-
-async function openDrawer(month) {
-  try {
-    const st = await get(`/api/stocktake?month=${month}`);
-    S.drawer = {
-      month: st.month,
-      date: st.snapshot ? st.snapshot.date : today(),
-      snapshot: st.snapshot,
-      prev_month: st.prev_month,
-      acc: st.accounts.map(a => ({ ...a, input: a.value === null || a.value === undefined ? '' : fmt(a.value) })),
-      menu: null,
-      adding: st.accounts.length === 0,
-      newAcc: { name: '', note: '', balance: '' },
-    };
-    draw();
-  } catch (e) { fail(e); }
-}
-
-function calcDrawer() {
-  let net = 0, todo = 0;
-  for (const a of S.drawer.acc) {
-    const v = parseNum(a.input);
-    if (v === null || Number.isNaN(v)) { todo++; continue; }
-    net += v;
-  }
-  return { net, todo };
-}
-
-function drawerHtml() {
-  const dr = S.drawer;
-  const c = calcDrawer();
-  return `<div class="sheet-bg" id="sheet-bg"><aside class="sheet" role="dialog" aria-modal="true" aria-label="记余额">
-<div class="sheet-hd">
-<h2 class="h1" style="font-size:28px">记余额 · ${monthLabel(dr.month)}</h2>
-<button type="button" class="x-close" data-close-st aria-label="关闭">×</button>
-</div>
-<div class="sheet-bd">
-<div style="display:flex;flex-wrap:wrap;gap:16px 28px;align-items:flex-end">
-<label style="display:flex;flex-direction:column;gap:4px;font-size:12px" class="mut">月份<input class="f" type="month" name="st-month" value="${dr.month}" style="width:154px;font-size:15px;font-weight:600"></label>
-<label style="display:flex;flex-direction:column;gap:4px;font-size:12px" class="mut">日期<input class="f" type="date" name="st-date" value="${dr.date}" style="width:150px;font-size:15px;font-weight:600"></label>
-<span style="flex:1"></span>
-<button type="button" class="lk" data-st="copy-prev"${dr.prev_month ? '' : ' disabled'}>复制上月值</button>
-</div>
-${dr.snapshot ? `<div class="banner"><span>已有 ${mShort(dr.month)}快照，保存将自动备份后覆盖。</span></div>` : ''}
-<div>
-<div class="mr mono" style="font-size:12px;color:#4A4740;border-bottom:2px solid #141414"><span>账户</span><span style="text-align:right">上月</span><span style="text-align:right">本月余额</span><span style="text-align:right">较上月</span><span></span></div>
-${dr.acc.map(a => {
-    const v = parseNum(a.input);
-    const d = a.prev !== null && a.prev !== undefined && v !== null && !Number.isNaN(v) ? v - a.prev : null;
-    return `<div class="mr rel" data-acc="${a.id}">
-<span><b>${esc(a.name)}</b>${a.note ? `<br><span class="mut" style="font-size:12px">${esc(a.note)}</span>` : ''}</span>
-<span class="mono mut" style="text-align:right">${a.prev === null || a.prev === undefined ? '—' : fmt(a.prev)}</span>
-<input class="f r${a.input === '' ? ' todo' : ''}" type="text" inputmode="decimal" data-bal="${a.id}" value="${esc(a.input)}" placeholder="待填" aria-label="${esc(a.name)} 余额">
-<span class="mono ${d === null ? '' : cls(d)}" style="font-size:12px;text-align:right" data-delta="${a.id}">${d === null ? '' : sgn(d, 0)}</span>
-<button type="button" class="lk plain" data-menu="${a.id}" aria-label="${esc(a.name)} 操作" style="justify-content:center;min-width:30px">⋯</button>
-${dr.menu === a.id ? accMenu(a) : ''}
-</div>`;
-  }).join('') || '<div class="empty">添加常用账户（如银行卡、货币基金、交易账户），负债填负数。</div>'}
-${dr.adding ? `<div class="mr new">
-<span style="display:flex;flex-direction:column;gap:4px"><input class="f" type="text" name="na-name" value="${esc(dr.newAcc.name)}" placeholder="账户名称"><input class="f" type="text" name="na-note" value="${esc(dr.newAcc.note)}" placeholder="备注" style="height:26px;font-size:12px"></span>
-<span class="mono mut" style="text-align:right">—</span>
-<input class="f r" type="text" name="na-bal" value="${esc(dr.newAcc.balance)}" placeholder="余额">
-<span></span>
-<button type="button" class="lk" data-st="add" data-once="acc-add"${busyAttr('acc-add')} style="justify-content:center">加</button>
-</div>` : ''}
-</div>
-<div style="display:flex;gap:18px;align-items:center"><button type="button" class="lk" data-st="toggle-add">${dr.adding ? '收起' : '+ 新增账户'}</button><span class="mut" style="font-size:12px">负债填负数</span></div>
-</div>
-<div class="sheet-ft">
-<div style="display:flex;gap:28px">
-<div><span class="mut" style="display:block;font-size:12px">净资产</span><span class="num" id="st-net" style="font-size:24px">${wan(c.net)} 万</span></div>
-<div><span class="mut" style="display:block;font-size:12px">待填</span><span class="num" id="st-todo" style="font-size:24px">${c.todo} 格</span></div>
-</div>
-<div style="display:flex;gap:10px"><button type="button" class="btn" data-close-st>取消</button><button type="button" class="btn pri" data-st="save" data-once="st-save"${busyAttr('st-save')}>保存</button></div>
-</div></aside></div>`;
-}
-
-function accMenu(a) {
-  return `<div class="menu" role="menu">
-<span class="mut" style="font-size:12px;padding:4px 14px">改名称</span>
-<input class="f" type="text" name="m-name" value="${esc(a.name)}" aria-label="账户名称">
-<span class="mut" style="font-size:12px;padding:8px 14px 0">备注</span>
-<input class="f" type="text" name="m-note" value="${esc(a.note || '')}" aria-label="备注">
-<button type="button" data-m="save" style="font-weight:700">保存</button>
-<button type="button" data-m="remove" style="color:#B3261E">移除账户</button>
-<button type="button" data-m="close" class="mut">关闭</button></div>`;
-}
-
-function liveDrawer() {
-  const c = calcDrawer();
-  const nEl = S.root.querySelector('#st-net');
-  const tEl = S.root.querySelector('#st-todo');
-  if (nEl) nEl.textContent = `${wan(c.net)} 万`;
-  if (tEl) tEl.textContent = `${c.todo} 格`;
-  for (const a of S.drawer.acc) {
-    const el = S.root.querySelector(`[data-delta="${a.id}"]`);
-    if (!el) continue;
-    const v = parseNum(a.input);
-    const d = a.prev !== null && a.prev !== undefined && v !== null && !Number.isNaN(v) ? v - a.prev : null;
-    el.textContent = d === null ? '' : sgn(d, 0);
-    el.className = `mono ${d === null ? '' : cls(d)}`;
-  }
-}
-
-const saveDrawer = once('st-save', async () => {
-  const dr = S.drawer;
-  if (!dr) return;
-  for (const a of dr.acc) {
-    if (a.input !== '' && Number.isNaN(parseNum(a.input))) return toast(`「${a.name}」的余额不是有效数字`, true);
-  }
-  const c = calcDrawer();
-  if (dr.snapshot && !await confirmBox(`覆盖 ${mShort(dr.month)}快照`, `${mShort(dr.month)}已有快照。保存前会自动备份，再用当前余额覆盖。`, '覆盖')) return;
-  if (c.todo && !await confirmBox('还有待填的格', `还有 <b>${c.todo}</b> 个账户未填，未填的不计入净资产，存档后仍可回来补。`, '仍然保存')) return;
-  try {
-    await post('/api/stocktake', {
-      month: dr.month,
-      date: dr.date,
-      balances: dr.acc.map(a => ({ account_id: a.id, balance: a.input === '' ? null : parseNum(a.input) })),
-    });
-    const savedMonth = dr.month;
-    S.drawer = null;
-    toast(`已保存 ${mShort(savedMonth)}余额快照`);
-    await reload(savedMonth);
-  } catch (e) { fail(e); }
-});
-
-function bind() {
-  const r = S.root;
-  r.querySelector('[data-pick-month]')?.addEventListener('change', e => go(`#/overview?month=${e.target.value}`));
-  r.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => go(`#/overview?month=${b.dataset.pick}`)));
-  r.querySelectorAll('[data-open-st]').forEach(b => b.addEventListener('click', () => openDrawer(b.dataset.openSt)));
-
-  const dr = S.drawer;
-  if (!dr) return;
-  r.querySelector('#sheet-bg')?.addEventListener('click', e => { if (e.target.id === 'sheet-bg') { S.drawer = null; draw(); } });
-  r.querySelectorAll('[data-close-st]').forEach(b => b.addEventListener('click', () => { S.drawer = null; draw(); }));
-  r.querySelector('[name="st-month"]')?.addEventListener('change', e => { if (e.target.value) openDrawer(e.target.value); });
-  r.querySelector('[name="st-date"]')?.addEventListener('change', e => { dr.date = e.target.value; });
-  r.querySelector('[data-st="copy-prev"]')?.addEventListener('click', () => {
-    let n = 0;
-    dr.acc.forEach(a => { if (a.input === '' && a.prev !== null && a.prev !== undefined) { a.input = fmt(a.prev); n++; } });
-    toast(n ? `已将 ${n} 个空格填为上月值` : '没有需要填充的空格');
-    draw();
-  });
-  r.querySelectorAll('[data-bal]').forEach(el => el.addEventListener('input', () => {
-    dr.acc.find(a => a.id === +el.dataset.bal).input = el.value;
-    el.classList.toggle('todo', el.value === '');
-    liveDrawer();
-  }));
-  r.querySelector('[data-st="toggle-add"]')?.addEventListener('click', () => {
-    dr.adding = !dr.adding;
-    draw();
-    r.querySelector('[name="na-name"]')?.focus();
-  });
-  if (dr.adding) {
-    r.querySelector('[name="na-name"]')?.addEventListener('input', e => { dr.newAcc.name = e.target.value; });
-    r.querySelector('[name="na-note"]')?.addEventListener('input', e => { dr.newAcc.note = e.target.value; });
-    r.querySelector('[name="na-bal"]')?.addEventListener('input', e => { dr.newAcc.balance = e.target.value; });
-    r.querySelector('[data-st="add"]')?.addEventListener('click', once('acc-add', async () => {
-      if (!dr.newAcc.name.trim()) return toast('请填写账户名称', true);
-      try {
-        const res = await post('/api/accounts', { name: dr.newAcc.name.trim(), note: dr.newAcc.note.trim() });
-        dr.acc.push({ id: res.id, name: dr.newAcc.name.trim(), note: dr.newAcc.note.trim(), prev: null, input: dr.newAcc.balance });
-        dr.newAcc = { name: '', note: '', balance: '' };
-        toast('已添加账户');
-        draw();
-      } catch (e) { fail(e); }
-    }));
-  }
-  r.querySelectorAll('[data-menu]').forEach(b => b.addEventListener('click', e => {
-    e.stopPropagation();
-    const id = +b.dataset.menu;
-    dr.menu = dr.menu === id ? null : id;
-    draw();
-  }));
-  const menu = r.querySelector('.menu');
-  if (menu) {
-    const acc = dr.acc.find(a => a.id === dr.menu);
-    menu.querySelector('[data-m="close"]')?.addEventListener('click', () => { dr.menu = null; draw(); });
-    menu.querySelector('[data-m="save"]')?.addEventListener('click', async () => {
-      const body = { name: menu.querySelector('[name="m-name"]').value.trim(), note: menu.querySelector('[name="m-note"]').value.trim() };
-      try {
-        await put(`/api/accounts/${acc.id}`, body);
-        Object.assign(acc, body);
-        dr.menu = null;
-        toast('已保存');
-        draw();
-      } catch (e) { fail(e); }
-    });
-    menu.querySelector('[data-m="remove"]')?.addEventListener('click', async () => {
-      if (!await confirmBox(`移除「${acc.name}」`, '无历史快照将直接删除；已有历史快照则从新盘点隐藏，历史月份记录完整保留。', '移除', true)) return;
-      try {
-        await del(`/api/accounts/${acc.id}`);
-        dr.acc = dr.acc.filter(x => x.id !== acc.id);
-        dr.menu = null;
-        toast('已移除账户');
-        draw();
-      } catch (e) { fail(e); }
-    });
-  }
-  r.querySelector('[data-st="save"]')?.addEventListener('click', saveDrawer);
+  return `<div class="scroll"><div class="mgrid">${cells}</div></div>`;
 }

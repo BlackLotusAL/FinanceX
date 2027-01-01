@@ -60,15 +60,18 @@ class TestHttpApi(unittest.TestCase):
             403,
         )
         self.assertEqual(self.req("GET", "/api/is?year=%3Cimg%3E")[0], 400)
+        self.assertEqual(self.req("GET", "/api/overview?year=bad")[0], 400)
         self.assertEqual(self.req("GET", "/api/bills?month=bad")[0], 400)
 
-    def test_end_to_end_flows_accounts_templates_categories(self):
+    def test_end_to_end_flows_overview_categories(self):
         st, meta = self.req("GET", "/api/meta")
         self.assertEqual(st, 200)
         self.assertEqual(meta["version"], "2.0.0")
-        self.assertEqual(len(meta["categories"]), 15)
+        self.assertEqual(len(meta["categories"]), 18)
+        self.assertIn("latest_month", meta)
+        self.assertNotIn("accounts", meta)
 
-        # 新建与修改、删除流水
+        # 新建与修改、总览图表与删除流水
         st, created = self.req("POST", "/api/flows", {
             "date": "2026-09-10", "amount": 88.5, "type": "expense", "merchant": "咖啡店",
         })
@@ -79,18 +82,16 @@ class TestHttpApi(unittest.TestCase):
         st, bills = self.req("GET", "/api/bills?month=2026-09")
         self.assertEqual(bills["counts"]["all"], 1)
         self.assertEqual(bills["counts"]["uncategorized"], 0)
-        self.assertEqual(self.req("DELETE", f"/api/flows/{fid}")[0], 200)
 
-        # 账户与盘点快照
-        st, acc = self.req("POST", "/api/accounts", {"name": "交易账户", "note": "合并券商"})
+        st, ov = self.req("GET", "/api/overview?year=2026")
         self.assertEqual(st, 200)
-        aid = acc["id"]
-        self.assertEqual(self.req("POST", "/api/stocktake", {
-            "month": "2026-09", "date": "2026-10-01", "balances": [{"account_id": aid, "balance": 150000}],
-        })[0], 200)
-        st, ov = self.req("GET", "/api/overview")
-        self.assertEqual(st, 200)
-        self.assertEqual(ov["detail"]["net"], 150000)
+        self.assertFalse(ov["empty"])
+        self.assertEqual(len(ov["monthly"]), 12)
+        self.assertEqual(len(ov["recent_12"]), 12)
+        self.assertEqual(ov["total"]["consume"], 88.5)
+        self.assertEqual(ov["consume_breakdown"][0]["name"], "餐饮食品")
+
+        self.assertEqual(self.req("DELETE", f"/api/flows/{fid}")[0], 200)
 
         # 分类增删改
         st, nc = self.req("POST", "/api/categories", {"grp": "consume", "name": "宠物"})
@@ -99,9 +100,23 @@ class TestHttpApi(unittest.TestCase):
         self.assertEqual(self.req("DELETE", f"/api/categories/{nc['id']}")[0], 200)
 
         # 确认已移除的旧接口均返回 404
-        for gone in ("/api/holdings", "/api/cf", "/api/bs", "/api/flows/batch", "/api/backups/restore"):
-            m = "POST" if gone in ("/api/flows/batch", "/api/backups/restore") else "GET"
-            self.assertEqual(self.req(m, gone, {} if m == "POST" else None)[0], 404)
+        for m, gone in (
+            ("GET", "/api/holdings"),
+            ("GET", "/api/cf"),
+            ("GET", "/api/bs"),
+            ("POST", "/api/accounts"),
+            ("GET", "/api/stocktake"),
+            ("POST", "/api/stocktake"),
+            ("GET", "/api/templates"),
+            ("POST", "/api/templates"),
+            ("POST", "/api/templates/apply"),
+            ("POST", "/api/templates/apply-prev"),
+            ("GET", "/api/fx"),
+            ("PUT", "/api/fx"),
+            ("POST", "/api/import/scan-dir"),
+            ("POST", "/api/trading/sync-yield"),
+        ):
+            self.assertEqual(self.req(m, gone, {} if m in ("POST", "PUT") else None)[0], 404)
 
         # 静态资源与 CSV 导出
         self.assertEqual(self.req("GET", "/")[0], 200)
