@@ -19,8 +19,20 @@ export async function openSalaryDrawer({ month, onSaved } = {}) {
       onSaved,
       date: data.date,
       prev: data.prev,
-      income: data.income_items.map(x => ({ label: x.label, amount: x.amount })),
-      deduct: data.deduct_items.map(x => ({ label: x.label, amount: x.amount })),
+      income: data.income_items.map(x => ({
+        label: x.label,
+        amount: x.amount,
+        category_id: x.category_id ?? null,
+        origLabel: x.label,
+        origCatId: x.category_id ?? null,
+      })),
+      deduct: data.deduct_items.map(x => ({
+        label: x.label,
+        amount: x.amount,
+        category_id: x.category_id ?? null,
+        origLabel: x.label,
+        origCatId: x.category_id ?? null,
+      })),
       oldSocialHint: null,
       busy: false,
     };
@@ -42,7 +54,7 @@ function onEsc(e) {
 
 function numVal(v) {
   const n = parseNum(v);
-  return n !== null && !Number.isNaN(n) && n > 0 ? n : 0;
+  return n !== null && !Number.isNaN(n) ? n : 0;
 }
 
 function calcTotals() {
@@ -128,8 +140,20 @@ function bind() {
   bg.querySelector('#sal-copy-prev')?.addEventListener('click', () => {
     if (!D.prev) return;
     D.date = D.prev.date;
-    D.income = D.prev.income_items.map(x => ({ label: x.label, amount: x.amount }));
-    D.deduct = D.prev.deduct_items.map(x => ({ label: x.label, amount: x.amount }));
+    D.income = D.prev.income_items.map(x => ({
+      label: x.label,
+      amount: x.amount,
+      category_id: x.category_id ?? null,
+      origLabel: x.label,
+      origCatId: x.category_id ?? null,
+    }));
+    D.deduct = D.prev.deduct_items.map(x => ({
+      label: x.label,
+      amount: x.amount,
+      category_id: x.category_id ?? null,
+      origLabel: x.label,
+      origCatId: x.category_id ?? null,
+    }));
     D.oldSocialHint = D.prev.old_social_total || null;
     toast(`已引用 ${D.prev.month} 工资单`);
     draw();
@@ -139,7 +163,13 @@ function bind() {
     const sec = el.dataset.sec;
     const idx = +el.dataset.idx;
     const arr = sec === 'income' ? D.income : D.deduct;
-    el.querySelector('[data-f="label"]').addEventListener('input', e => { arr[idx].label = e.target.value; });
+    el.querySelector('[data-f="label"]').addEventListener('input', e => {
+      const val = e.target.value;
+      arr[idx].label = val;
+      if (arr[idx].origLabel !== undefined) {
+        arr[idx].category_id = val === arr[idx].origLabel ? arr[idx].origCatId : null;
+      }
+    });
     el.querySelector('[data-f="amount"]').addEventListener('input', e => {
       arr[idx].amount = e.target.value;
       updateLiveTotals();
@@ -153,7 +183,7 @@ function bind() {
   }));
 
   bg.querySelectorAll('[data-add]').forEach(b => b.addEventListener('click', () => {
-    (b.dataset.add === 'income' ? D.income : D.deduct).push({ label: '', amount: null });
+    (b.dataset.add === 'income' ? D.income : D.deduct).push({ label: '', amount: null, category_id: null });
     draw();
   }));
 
@@ -164,8 +194,8 @@ function bind() {
       const res = await post('/api/salary', {
         month: D.month,
         date: D.date,
-        income_items: D.income.map(x => ({ label: x.label, amount: numVal(x.amount) })),
-        deduct_items: D.deduct.map(x => ({ label: x.label, amount: numVal(x.amount) })),
+        income_items: D.income.map(x => ({ label: x.label, amount: numVal(x.amount), category_id: x.category_id ?? null })),
+        deduct_items: D.deduct.map(x => ({ label: x.label, amount: numVal(x.amount), category_id: x.category_id ?? null })),
       });
       await loadMeta();
       const cb = D.onSaved;

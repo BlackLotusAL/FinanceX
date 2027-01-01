@@ -131,12 +131,18 @@ def _latest_trading_as_of(conn, max_month: str | None = None) -> dict[str, dict]
             row["metrics"] = json.loads(row.get("metrics_json") or "{}")
             out[aid] = {**a, "snapshot": row}
         else:
-            # 兜底：若尚无 ending_equity，则回退到最新持仓合计
-            h_asof = conn.execute(
-                "SELECT MAX(as_of) FROM trading_holdings WHERE account_id=?", (aid,)
-            ).fetchone()
+            # 兜底：若尚无 ending_equity，则回退到 <= max_month 范围内的最新持仓合计
+            if max_month:
+                h_asof = conn.execute(
+                    "SELECT MAX(as_of) FROM trading_holdings WHERE account_id=? AND substr(as_of,1,7)<=?",
+                    (aid, max_month),
+                ).fetchone()
+            else:
+                h_asof = conn.execute(
+                    "SELECT MAX(as_of) FROM trading_holdings WHERE account_id=?", (aid,)
+                ).fetchone()
             as_of = h_asof[0] if h_asof and h_asof[0] else None
-            if as_of and (not max_month or as_of[:7] <= max_month):
+            if as_of:
                 mv = conn.execute(
                     "SELECT SUM(market_value) FROM trading_holdings WHERE account_id=? AND as_of=?",
                     (aid, as_of),
@@ -191,9 +197,16 @@ def _split_trading_to_buckets_and_ccy(conn, acct: dict, rates: dict[str, float])
                 cash_orig, inv_orig = bd_cash, bd_inv
     elif aid in ("binance", "okx"):
         cash_sub, inv_sub = "稳定币/理财", "加密持仓"
-        h_asof = conn.execute(
-            "SELECT MAX(as_of) FROM trading_holdings WHERE account_id=?", (aid,)
-        ).fetchone()
+        snap_m = snap.get("month")
+        if snap_m:
+            h_asof = conn.execute(
+                "SELECT MAX(as_of) FROM trading_holdings WHERE account_id=? AND substr(as_of,1,7)<=?",
+                (aid, snap_m),
+            ).fetchone()
+        else:
+            h_asof = conn.execute(
+                "SELECT MAX(as_of) FROM trading_holdings WHERE account_id=?", (aid,)
+            ).fetchone()
         if h_asof and h_asof[0]:
             hrows = db.rows(conn.execute(
                 "SELECT symbol, name, market_value FROM trading_holdings WHERE account_id=? AND as_of=?",
@@ -210,6 +223,11 @@ def _split_trading_to_buckets_and_ccy(conn, acct: dict, rates: dict[str, float])
                 inv_orig = max(0.0, round(eq - cash_orig, 2))
     elif aid == "alipay_fund":
         cash_sub, inv_sub = "货币资金", "基金持仓"
+
+    # 确保各分桶之和与账户总净值严格对平（避免 Options/Alpha 等未归类子钱包从净资产消失）
+    if eq > 0 and abs((cash_orig + inv_orig) - eq) > 0.05:
+        cash_orig = min(eq, max(0.0, cash_orig))
+        inv_orig = max(0.0, eq - cash_orig)
 
     cash_cny = round(trading.to_cny(cash_orig, ccy, rates), 2)
     inv_cny = round(trading.to_cny(inv_orig, ccy, rates), 2)
@@ -250,10 +268,7 @@ def _split_trading_to_buckets_and_ccy(conn, acct: dict, rates: dict[str, float])
 
 
 def _manual_snapshot_for_month(conn, month: str) -> tuple[list[dict], str | None]:
-    """返回某月（或向前沿用最近已盘点月份）的手动资产/负债项列表与实际盘点月份。"""
-    items = db.rows(conn.execute(
-        "SELECT id, name, bucket, currency, sort FROM asset_items WHERE active=1 ORDER BY sort, id"
-    ))
+    """返回某月（或向前沿用最近已盘点月份）的手动资产/负债项列表与实际盘点月份（保留历史快照中已停用条目）。"""
     snap_month_row = conn.execute(
         "SELECT MAX(month) FROM asset_snapshots WHERE month <= ?", (month,)
     ).fetchone()
@@ -265,6 +280,12 @@ def _manual_snapshot_for_month(conn, month: str) -> tuple[list[dict], str | None
             "SELECT item_id, amount FROM asset_snapshots WHERE month=?", (snap_month,)
         ):
             val_map[r[0]] = float(r[1] or 0.0)
+
+    present_ids = {iid for iid, amt in val_map.items() if abs(amt) > 0.005}
+    all_items = db.rows(conn.execute(
+        "SELECT id, name, bucket, currency, sort, active FROM asset_items ORDER BY sort, id"
+    ))
+    items = [it for it in all_items if it["active"] == 1 or it["id"] in present_ids]
 
     out = []
     for it in items:
@@ -282,6 +303,7 @@ def _manual_snapshot_for_month(conn, month: str) -> tuple[list[dict], str | None
 def _available_years(conn) -> list[str]:
     ys = {r[0] for r in conn.execute("SELECT DISTINCT substr(date,1,4) FROM flows")}
     ys.update(r[0] for r in conn.execute("SELECT DISTINCT substr(month,1,4) FROM trading_monthly"))
+    ys.update(r[0] for r in conn.execute("SELECT DISTINCT substr(as_of,1,4) FROM trading_holdings"))
     ys.update(r[0] for r in conn.execute("SELECT DISTINCT substr(month,1,4) FROM asset_snapshots"))
     ys.add(str(Date.today().year))
     return sorted(ys, reverse=True)
@@ -292,6 +314,7 @@ def _latest_year(conn) -> str:
     for sql in (
         "SELECT MAX(substr(month,1,4)) FROM asset_snapshots",
         "SELECT MAX(substr(month,1,4)) FROM trading_monthly",
+        "SELECT MAX(substr(as_of,1,4)) FROM trading_holdings",
         "SELECT MAX(substr(date,1,4)) FROM flows",
     ):
         r = conn.execute(sql).fetchone()
@@ -306,11 +329,12 @@ def overview(conn, year: str | None = None) -> dict:
     ys = _available_years(conn)
     y = year or _latest_year(conn)
 
-    # 确定目标年度的基准月份（若为最新有数据年份，取该年最新月份）
+    # 确定目标年度的基准月份（取该年最新有数据的月份）
     max_ym_candidates = []
     for sql in (
         "SELECT MAX(month) FROM asset_snapshots WHERE substr(month,1,4)=?",
         "SELECT MAX(month) FROM trading_monthly WHERE substr(month,1,4)=? AND ending_equity IS NOT NULL",
+        "SELECT MAX(substr(as_of,1,7)) FROM trading_holdings WHERE substr(as_of,1,4)=?",
         "SELECT MAX(substr(date,1,7)) FROM flows WHERE substr(date,1,4)=?",
     ):
         r = conn.execute(sql, (y,)).fetchone()
@@ -390,7 +414,7 @@ def overview(conn, year: str | None = None) -> dict:
 
     # 月度净资产走势（1..12 月）
     history = _history_snapshots(conn, y)
-    # 找出当年每个有完整交易快照的月份（或有手动盘点月份）
+    # 找出当年每个有完整交易快照的月份（含仅持仓快照与显式空持仓日期，或有手动盘点月份）
     all_tr_rows = db.rows(conn.execute(
         "SELECT account_id, month, currency, ending_equity FROM trading_monthly "
         "WHERE ending_equity IS NOT NULL ORDER BY month"
@@ -398,6 +422,12 @@ def overview(conn, year: str | None = None) -> dict:
     tr_by_acct: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
     for r in all_tr_rows:
         tr_by_acct[r["account_id"]].append((r["month"], r["currency"], float(r["ending_equity"])))
+    for r in conn.execute("SELECT DISTINCT account_id, substr(as_of,1,7) FROM trading_holdings"):
+        aid, hm = r[0], r[1]
+        if hm and not any(rm == hm for rm, _, _ in tr_by_acct[aid]):
+            tr_by_acct[aid].append((hm, "", 0.0))
+    for aid in tr_by_acct:
+        tr_by_acct[aid].sort(key=lambda x: x[0])
     eq_accts = sorted(tr_by_acct.keys())
     first_tr_m = {aid: tr_by_acct[aid][0][0] for aid in eq_accts}
 
@@ -560,14 +590,15 @@ def overview(conn, year: str | None = None) -> dict:
 def get_snapshot(conn, month: str) -> dict:
     """获取某月的资产盘点表单（手动非交易项 + 交易账户只读汇总 + 上月引用）。"""
     rates = trading.get_fx_rates(conn)
-    items = db.rows(conn.execute(
-        "SELECT id, name, bucket, currency, sort FROM asset_items WHERE active=1 ORDER BY sort, id"
-    ))
     cur_rows = {
         r[0]: float(r[1] or 0.0)
         for r in conn.execute("SELECT item_id, amount FROM asset_snapshots WHERE month=?", (month,))
     }
     has_cur = len(cur_rows) > 0
+    all_items = db.rows(conn.execute(
+        "SELECT id, name, bucket, currency, sort, active FROM asset_items ORDER BY sort, id"
+    ))
+    items = [it for it in all_items if it["active"] == 1 or it["id"] in cur_rows]
 
     prev_m_row = conn.execute(
         "SELECT MAX(month) FROM asset_snapshots WHERE month < ?", (month,)
@@ -641,9 +672,10 @@ def save_snapshot(conn, month: str, items: list[dict]) -> dict:
     ts = db.now()
     valid_buckets = set(BUCKET_LABELS.keys())
     with db.lock():
-        existing_ids = {
-            r[0] for r in conn.execute("SELECT id FROM asset_items WHERE active=1")
-        }
+        all_existing = {r[0] for r in conn.execute("SELECT id FROM asset_items")}
+        active_ids = {r[0] for r in conn.execute("SELECT id FROM asset_items WHERE active=1")}
+        latest_snap_row = conn.execute("SELECT MAX(month) FROM asset_snapshots").fetchone()
+        latest_snap = latest_snap_row[0] if latest_snap_row and latest_snap_row[0] else ""
         kept_ids = set()
         conn.execute("DELETE FROM asset_snapshots WHERE month=?", (month,))
 
@@ -663,7 +695,7 @@ def save_snapshot(conn, month: str, items: list[dict]) -> dict:
                 amt = 0.0
 
             item_id = it.get("id")
-            if item_id and int(item_id) in existing_ids:
+            if item_id and int(item_id) in all_existing:
                 item_id = int(item_id)
                 conn.execute(
                     "UPDATE asset_items SET name=?, bucket=?, currency=?, sort=? WHERE id=?",
@@ -681,9 +713,10 @@ def save_snapshot(conn, month: str, items: list[dict]) -> dict:
                 (month, item_id, amt, ts),
             )
 
-        # 未保留的已有条目软停用（保留历史月份快照完整性）
-        for old_id in existing_ids - kept_ids:
-            conn.execute("UPDATE asset_items SET active=0 WHERE id=?", (old_id,))
+        # 仅在保存最新（或未来）月份盘点时，将未保留的活跃条目软停用（不影响历史月份快照）
+        if not latest_snap or month >= latest_snap:
+            for old_id in active_ids - kept_ids:
+                conn.execute("UPDATE asset_items SET active=0 WHERE id=?", (old_id,))
 
         conn.commit()
     return overview(conn, month[:4])

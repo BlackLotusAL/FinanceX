@@ -397,7 +397,7 @@ def parse_credit_card_abc(pages: list[pdf_reader.PdfPage]):
         desc = rec["desc"]
         sec = rec["section"]
 
-        key_sig = (rec["card4"], rec["tdate"], rec["pdate"], round(sett_val, 2), desc[:18])
+        key_sig = (rec["card4"], rec["tdate"], rec["pdate"], round(sett_val, 2))
         seq = seq_counter.get(key_sig, 0) + 1
         seq_counter[key_sig] = seq
         order_no = f"cc:{rec['card4']}:{rec['tdate']}:{rec['pdate']}:{seq}:{sett_val:.2f}"

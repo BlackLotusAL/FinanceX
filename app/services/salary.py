@@ -221,7 +221,7 @@ def save_sheet(conn, month: str, date_s: str, income_items: list[dict], deduct_i
 
     for item in income_items:
         amt = float(item.get("amount") or 0)
-        if amt <= 0.004:
+        if abs(amt) <= 0.004:
             continue
         lbl = (item.get("label") or "").strip() or "工资收入"
         raw_cid = item.get("category_id")
@@ -232,7 +232,7 @@ def save_sheet(conn, month: str, date_s: str, income_items: list[dict], deduct_i
 
     for item in deduct_items:
         amt = float(item.get("amount") or 0)
-        if amt <= 0.004:
+        if abs(amt) <= 0.004:
             continue
         lbl = (item.get("label") or "").strip() or "工资扣款"
         raw_cid = item.get("category_id")
@@ -242,7 +242,7 @@ def save_sheet(conn, month: str, date_s: str, income_items: list[dict], deduct_i
         to_insert.append(("expense", cid, lbl, amt))
 
     if not to_insert:
-        raise ValueError("请至少填写一项金额大于 0 的收入或扣款")
+        raise ValueError("请至少填写一项非零的收入或扣款")
 
     with db.lock():
         ts = db.now()

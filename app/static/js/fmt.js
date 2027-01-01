@@ -96,5 +96,5 @@ export function parseFlowAmount(type, raw) {
   const num = parseNum(raw);
   if (num === null || Number.isNaN(num)) return null;
   if (type === 'expense') return raw.startsWith('+') ? -Math.abs(num) : Math.abs(num);
-  return Math.abs(num);
+  return num;
 }

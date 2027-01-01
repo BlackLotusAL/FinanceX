@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from collections import defaultdict
 from datetime import datetime
@@ -53,7 +54,7 @@ def _fnum(s: str | None) -> float:
     t = t.replace(",", "").replace("$", "").replace("¥", "").replace("￥", "").replace(" ", "")
     if not t or t in ("--", "-", "/", "N/A"):
         return 0.0
-    m = re.match(r"^[+-]?\d+(?:\.\d+)?", t)
+    m = re.match(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", t)
     return float(m.group(0)) if m else 0.0
 
 
@@ -124,20 +125,29 @@ def sniff_and_parse(filename: str, data: bytes, passwords: list[str] | None = No
 
     if low.endswith(".csv"):
         text, enc = _decode_csv_text(data)
-        head = "\n".join(text.splitlines()[:30])
-        if "交易对方" in head and ("交易时间" in head or "交易创建时间" in head):
+        head_lines = text.splitlines()[:30]
+        header_sets = [
+            {cell.strip().lstrip("\ufeff") for cell in row if cell is not None}
+            for row in csv.reader(io.StringIO("\n".join(head_lines)))
+            if row
+        ]
+        def _has_cols(*required: str) -> bool:
+            req = set(required)
+            return any(req.issubset(cols) for cols in header_sets)
+
+        if any("交易对方" in cols and ("交易时间" in cols or "交易创建时间" in cols) for cols in header_sets):
             return {"domain": "flow", "kind": "alipay", "encoding": enc, "rows": parsers.parse_alipay(data)}
-        if "用户 ID,时间,账户,操作,币种,变更" in head or ("账户" in head and "操作" in head and "币种" in head and "变更" in head):
+        if _has_cols("账户", "操作", "币种", "变更"):
             return {"domain": "trading", "kind": "binance_ledger", "encoding": enc, "trading": parse_binance_ledger(text)}
-        if "代币名称/币种名称/币对" in head and "已实现利润" in head:
+        if _has_cols("代币名称/币种名称/币对", "已实现利润"):
             return {"domain": "trading", "kind": "binance_futures", "encoding": enc, "trading": parse_binance_futures(text)}
-        if "订单编号,时间,交易对,方向,价格,已执行" in head:
+        if _has_cols("订单编号", "时间", "交易对", "方向", "价格", "已执行"):
             return {"domain": "trading", "kind": "binance_spot", "encoding": enc, "trading": parse_binance_spot(text)}
-        if "账单类型,交易品种,交易类型" in head and "交易账户余额-USD" in head:
+        if _has_cols("账单类型", "交易品种", "交易类型", "交易账户余额-USD"):
             return {"domain": "trading", "kind": "okx_unified", "encoding": enc, "trading": parse_okx_unified(text)}
-        if "转账前余额,转账后余额,币种,数量-USD" in head:
+        if _has_cols("转账前余额", "转账后余额", "币种", "数量-USD"):
             return {"domain": "trading", "kind": "okx_funding", "encoding": enc, "trading": parse_okx_funding(text)}
-        if "仓位创建时间,仓位更新时间" in head and "强平清算费" in head:
+        if _has_cols("仓位创建时间", "仓位更新时间", "强平清算费"):
             return {"domain": "trading", "kind": "okx_positions", "encoding": enc, "trading": parse_okx_positions(text)}
         raise parsers.ParseError(f"无法识别 CSV 账单格式：{filename}")
 
@@ -280,6 +290,7 @@ def parse_eastmoney_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
             ms["metrics"]["avg_20d_asset"] = round(avg20, 2)
 
     return {
+        "kind": "eastmoney_stmt",
         "account_id": "eastmoney",
         "currency": "CNY",
         "monthly": monthly,
@@ -378,7 +389,7 @@ def parse_zabank_bank_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
                     ms["withdraw"] += amt_hkd
 
     ms["net_inflow"] = round(ms["deposit"] - ms["withdraw"], 2)
-    return {"account_id": "zabank", "currency": "HKD", "monthly": {ym: ms}, "holdings": [], "as_of": f"{ym}-28"}
+    return {"kind": "zabank_bank", "account_id": "zabank", "currency": "HKD", "monthly": {ym: ms}, "holdings": [], "as_of": f"{ym}-28"}
 
 
 def parse_zabank_invest_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
@@ -513,6 +524,7 @@ def parse_zabank_invest_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
     ms["fees"] = round(fees_hkd, 2)
     ms["breakdown"] = {k: round(v, 2) for k, v in breakdown.items() if v > 0}
     return {
+        "kind": "zabank_invest",
         "account_id": "zabank",
         "currency": "HKD",
         "monthly": {ym: ms},
@@ -595,20 +607,21 @@ def parse_binance_stmt_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
     if ym:
         ms = _empty_month("binance", ym, "USD")
         ms["ending_equity"] = round(tot_val, 2)
-        ms["cash_balance"] = round(breakdown.get("Spot & Margin", 0.0) + breakdown.get("Funding", 0.0), 2)
-        ms["invest_value"] = round(breakdown.get("Earn", 0.0) + breakdown.get("Futures", 0.0), 2)
+        cash_w = round(breakdown.get("Spot & Margin", 0.0) + breakdown.get("Funding", 0.0), 2)
+        # 所有其余钱包（Earn / Futures / Options / Stock / Alpha 等）归入 invest_value，确保与 ending_equity 严格对平
+        ms["cash_balance"] = round(min(ms["ending_equity"], max(0.0, cash_w)), 2)
+        ms["invest_value"] = round(max(0.0, ms["ending_equity"] - ms["cash_balance"]), 2)
         ms["breakdown"] = breakdown
         ms["metrics"]["opening_equity_period"] = round(open_val, 2)
         monthly[ym] = ms
 
-    return {"account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": holdings, "as_of": as_of}
+    return {"kind": "binance_stmt", "account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": holdings, "as_of": as_of}
 
 
 def parse_binance_ledger(text: str) -> dict:
     """解析 Binance 交易流水 CSV（按月聚合充提、盈亏、理财利息、手续费与资金费）。"""
     reader = csv.DictReader(io.StringIO(text))
     monthly: dict[str, dict] = {}
-    # 估算常见非稳定币手续费折合 USD（仅用于 BNB 等微额手续费统计）
     approx_px = {"BNB": 600.0, "BTC": 60000.0, "ETH": 2500.0}
     for r in reader:
         ts = (r.get("时间") or "").strip()
@@ -619,6 +632,8 @@ def parse_binance_ledger(text: str) -> dict:
         coin = (r.get("币种") or "").strip().upper()
         chg = _fnum(r.get("变更"))
         usd = chg if coin in _STABLES else chg * approx_px.get(coin, 0.0)
+        if abs(usd) <= 1e-12:
+            continue
 
         ms = monthly.setdefault(ym, _empty_month("binance", ym, "USD"))
         if op == "Deposit":
@@ -640,7 +655,14 @@ def parse_binance_ledger(text: str) -> dict:
 
     for ms in monthly.values():
         ms["net_inflow"] = round(ms["deposit"] - ms["withdraw"], 2)
-    return {"account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
+    return {
+        "kind": "binance_ledger",
+        "account_id": "binance",
+        "currency": "USD",
+        "monthly": monthly,
+        "holdings": [],
+        "as_of": "",
+    }
 
 
 def parse_binance_spot(text: str) -> dict:
@@ -656,7 +678,7 @@ def parse_binance_spot(text: str) -> dict:
         ms["trade_count"] += 1
         ms["trade_volume"] += abs(amt)
         ms["metrics"]["spot_trades"] = ms["metrics"].get("spot_trades", 0) + 1
-    return {"account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
+    return {"kind": "binance_spot", "account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
 
 
 def parse_binance_futures(text: str) -> dict:
@@ -669,15 +691,21 @@ def parse_binance_futures(text: str) -> dict:
         ym = ts[:7]
         amt = _fnum(r.get("金额"))
         pnl = _fnum(r.get("已实现利润"))
+        fee = abs(_fnum(r.get("手续费")))
         ms = monthly.setdefault(ym, _empty_month("binance", ym, "USD"))
         ms["trade_count"] += 1
         ms["trade_volume"] += abs(amt)
+        ms["realized_pnl"] += pnl
+        ms["fees"] += fee
         ms["metrics"]["futures_trades"] = ms["metrics"].get("futures_trades", 0) + 1
         if abs(pnl) > 1e-9:
             ms["metrics"]["futures_closed_fills"] = ms["metrics"].get("futures_closed_fills", 0) + 1
             if pnl > 0:
                 ms["metrics"]["futures_win_fills"] = ms["metrics"].get("futures_win_fills", 0) + 1
-    return {"account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
+    for ms in monthly.values():
+        ms["realized_pnl"] = round(ms["realized_pnl"], 2)
+        ms["fees"] = round(ms["fees"], 2)
+    return {"kind": "binance_futures", "account_id": "binance", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
 
 
 # ---------- 4. OKX（统一交易账单 / 资金账单 / 持仓历史 CSV） ----------
@@ -711,15 +739,18 @@ def parse_okx_unified(text: str) -> dict:
         ttype = (r.get("交易类型") or "").strip()
         pnl_usd = _fnum(r.get("收益-USD"))
         fee_usd = abs(_fnum(r.get("手续费-USD")))
-        chg_usd = abs(_fnum(r.get("交易账户余额变动-USD")))
+        signed_chg_usd = _fnum(r.get("交易账户余额变动-USD"))
+        chg_usd = abs(signed_chg_usd)
 
         ms = monthly.setdefault(ym, _empty_month("okx", ym, "USD"))
         if ttype in ("资金费收入", "资金费支出"):
             ms["funding_fee"] += pnl_usd
         elif ttype == "强平惩罚费":
-            ms["fees"] += abs(_fnum(r.get("仓位余额变动")))
+            liq_fee = abs(signed_chg_usd) if abs(signed_chg_usd) > 1e-9 else abs(_fnum(r.get("仓位余额变动")))
+            ms["fees"] += liq_fee
         elif ttype == "穿仓代偿":
-            ms["realized_pnl"] += _fnum(r.get("仓位余额变动"))
+            comp_usd = signed_chg_usd if abs(signed_chg_usd) > 1e-9 else _fnum(r.get("仓位余额变动"))
+            ms["realized_pnl"] += comp_usd
         else:
             ms["realized_pnl"] += pnl_usd
         ms["fees"] += fee_usd
@@ -770,7 +801,7 @@ def parse_okx_unified(text: str) -> dict:
             "unrealized_pnl": None,
             "extra": {},
         })
-    return {"account_id": "okx", "currency": "USD", "monthly": monthly, "holdings": holdings, "as_of": as_of}
+    return {"kind": "okx_unified", "account_id": "okx", "currency": "USD", "monthly": monthly, "holdings": holdings, "as_of": as_of}
 
 
 def parse_okx_funding(text: str) -> dict:
@@ -799,7 +830,7 @@ def parse_okx_funding(text: str) -> dict:
             ms["yield_income"] += max(0.0, usd)
     for ms in monthly.values():
         ms["net_inflow"] = round(ms["deposit"] - ms["withdraw"], 2)
-    return {"account_id": "okx", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
+    return {"kind": "okx_funding", "account_id": "okx", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
 
 
 def parse_okx_positions(text: str) -> dict:
@@ -821,7 +852,7 @@ def parse_okx_positions(text: str) -> dict:
             m["pos_wins"] = m.get("pos_wins", 0) + 1
         if "强平" in ctype:
             m["pos_liquidations"] = m.get("pos_liquidations", 0) + 1
-    return {"account_id": "okx", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
+    return {"kind": "okx_positions", "account_id": "okx", "currency": "USD", "monthly": monthly, "holdings": [], "as_of": ""}
 
 
 # ---------- 5. 蚂蚁基金交易明细 PDF ----------
@@ -950,18 +981,21 @@ def parse_alipay_fund_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
             ms["withdraw"] += rec["amount"]
             fs["sold_amt"] += rec["amount"]
             fs["shares"] -= rec["shares"]
+        elif "红利再投" in rec["tx_type"]:
+            ms["yield_income"] += rec["amount"]
+            fs["shares"] += rec["shares"]
         elif "分红" in rec["tx_type"]:
             ms["yield_income"] += rec["amount"]
 
     for ms in monthly.values():
         ms["net_inflow"] = round(ms["deposit"] - ms["withdraw"], 2)
 
-    # 汇总仍在持或有显著净投入的基金作为持仓参考（成本/净投入视角）
+    # 汇总仍在持有的基金作为持仓参考（仅按剩余份额判断，已全部赎回的基金不将已实现亏损计作资产）
     holdings: list[dict] = []
     for code, fs in sorted(fund_state.items(), key=lambda kv: -(kv[1]["bought_amt"] - kv[1]["sold_amt"])):
-        net_cost = round(fs["bought_amt"] - fs["sold_amt"], 2)
-        if fs["shares"] <= 0.01 and net_cost <= 1.0:
+        if fs["shares"] <= 0.01:
             continue
+        net_cost = round(fs["bought_amt"] - fs["sold_amt"], 2)
         holdings.append({
             "account_id": "alipay_fund",
             "as_of": last_date or "2026-12-31",
@@ -977,7 +1011,7 @@ def parse_alipay_fund_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
             "extra": {"basis": "累计净投入", "bought": round(fs["bought_amt"], 2), "sold": round(fs["sold_amt"], 2)},
         })
 
-    return {"account_id": "alipay_fund", "currency": "CNY", "monthly": monthly, "holdings": holdings, "as_of": last_date}
+    return {"kind": "alipay_fund", "account_id": "alipay_fund", "currency": "CNY", "monthly": monthly, "holdings": holdings, "as_of": last_date}
 
 
 # ---------- 5b. 蚂蚁基金资产证明 PDF (CNY) ----------
@@ -1065,6 +1099,7 @@ def parse_alipay_fund_asset_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
         monthly[ym] = ms
 
     return {
+        "kind": "alipay_fund_asset",
         "account_id": "alipay_fund",
         "currency": "CNY",
         "monthly": monthly,
@@ -1076,55 +1111,95 @@ def parse_alipay_fund_asset_pdf(pages: list[pdf_reader.PdfPage]) -> dict:
 # ---------- 多文件合并与跨所互转识别 ----------
 
 def merge_trading_batch(items: list[dict]) -> dict:
-    """将同一批次中解析出的多份交易账户文件合并为按 (account_id, month) 聚合结果及最新持仓。"""
-    by_acct_month: dict[tuple[str, str], dict] = {}
-    holdings_by_acct: dict[str, tuple[str, list[dict]]] = {}  # acct -> (as_of, list)
-
+    """将同一批次中解析出的多份交易账户文件合并为按 (account_id, month) 聚合结果及按 (account_id, as_of) 保留的持仓快照。"""
+    unique_items: list[dict] = []
+    seen_item_sigs: set[str] = set()
     for it in items:
+        sig = json.dumps(
+            {
+                "account_id": it.get("account_id"),
+                "kind": it.get("kind") or "_default",
+                "as_of": it.get("as_of") or "",
+                "monthly": it.get("monthly") or {},
+                "holdings": it.get("holdings") or [],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        if sig in seen_item_sigs:
+            continue
+        seen_item_sigs.add(sig)
+        unique_items.append(it)
+
+    # 若同月同时存在 binance_ledger 与 binance_futures，以 binance_ledger 的盈亏与手续费为准避免重复累加
+    binance_ledger_months: set[str] = set()
+    for it in unique_items:
+        if it.get("account_id") == "binance" and it.get("kind") == "binance_ledger":
+            binance_ledger_months.update((it.get("monthly") or {}).keys())
+
+    by_acct_month: dict[tuple[str, str], dict] = {}
+    val_asof: dict[tuple[str, str], dict[str, str]] = {}
+    holdings_by_key: dict[tuple[str, str], list[dict]] = {}
+
+    for it in unique_items:
         aid = it["account_id"]
         ccy = it["currency"]
+        src_kind = it.get("kind") or ""
+        item_asof = str(it.get("as_of") or "")
+
         for ym, ms in it.get("monthly", {}).items():
             key = (aid, ym)
-            dst = by_acct_month.get(key)
-            if dst is None:
-                dst = _empty_month(aid, ym, ccy)
-                by_acct_month[key] = dst
+            if key not in by_acct_month:
+                by_acct_month[key] = _empty_month(aid, ym, ccy)
+                val_asof[key] = {}
+            dst = by_acct_month[key]
+            asof_map = val_asof[key]
+            snap_asof = item_asof or str((ms.get("metrics") or {}).get("as_of") or "")
 
-            dst["deposit"] += ms["deposit"]
-            dst["withdraw"] += ms["withdraw"]
-            dst["realized_pnl"] += ms["realized_pnl"]
-            dst["yield_income"] += ms["yield_income"]
-            dst["fees"] += ms["fees"]
-            dst["funding_fee"] += ms["funding_fee"]
-            dst["trade_count"] += ms["trade_count"]
-            dst["trade_volume"] += ms["trade_volume"]
+            dst["deposit"] += float(ms.get("deposit", 0.0) or 0.0)
+            dst["withdraw"] += float(ms.get("withdraw", 0.0) or 0.0)
+            if not (aid == "binance" and src_kind == "binance_futures" and ym in binance_ledger_months):
+                dst["realized_pnl"] += float(ms.get("realized_pnl", 0.0) or 0.0)
+                dst["fees"] += float(ms.get("fees", 0.0) or 0.0)
+            dst["yield_income"] += float(ms.get("yield_income", 0.0) or 0.0)
+            dst["funding_fee"] += float(ms.get("funding_fee", 0.0) or 0.0)
+            dst["trade_count"] += int(ms.get("trade_count", 0) or 0)
+            dst["trade_volume"] += float(ms.get("trade_volume", 0.0) or 0.0)
+
+            for vk in ("cash_balance", "invest_value", "ending_equity"):
+                if ms.get(vk) is not None:
+                    prev_d = asof_map.get(vk, "")
+                    if dst[vk] is None or not prev_d or snap_asof >= prev_d:
+                        dst[vk] = round(float(ms[vk]), 2)
+                        if snap_asof:
+                            asof_map[vk] = snap_asof
+
+            if ms.get("breakdown"):
+                prev_bd = asof_map.get("breakdown", "")
+                if not dst["breakdown"] or not prev_bd or snap_asof >= prev_bd:
+                    dst["breakdown"].update(ms["breakdown"])
+                    if snap_asof:
+                        asof_map["breakdown"] = snap_asof
+
+            for mk, mv in (ms.get("metrics") or {}).items():
+                if isinstance(mv, (int, float)) and mk in dst["metrics"] and isinstance(dst["metrics"][mk], (int, float)):
+                    dst["metrics"][mk] += mv
+                else:
+                    dst["metrics"][mk] = mv
+
             dst["transfer_events"].extend(ms.get("transfer_events", []))
 
-            if ms["cash_balance"] is not None:
-                dst["cash_balance"] = ms["cash_balance"]
-            if ms["invest_value"] is not None:
-                dst["invest_value"] = ms["invest_value"]
-            if ms["ending_equity"] is not None:
-                dst["ending_equity"] = ms["ending_equity"]
-            if ms.get("breakdown"):
-                dst["breakdown"].update(ms["breakdown"])
-            if ms.get("metrics"):
-                for mk, mv in ms["metrics"].items():
-                    if isinstance(mv, (int, float)) and mk in dst["metrics"] and isinstance(dst["metrics"][mk], (int, float)):
-                        dst["metrics"][mk] += mv
-                    else:
-                        dst["metrics"][mk] = mv
-
-        # 持仓保留各平台最新 as_of 日期的一份
+        # 按 (account_id, as_of) 保留每一个历史日期的持仓快照，不丢弃较早月份
         hlist = it.get("holdings") or []
         if hlist:
-            as_of = it.get("as_of") or hlist[0].get("as_of") or ""
-            prev = holdings_by_acct.get(aid)
-            if prev is None or as_of >= prev[0]:
-                holdings_by_acct[aid] = (as_of, hlist)
+            by_date: dict[str, list[dict]] = defaultdict(list)
+            for h in hlist:
+                d_key = h.get("as_of") or item_asof
+                by_date[d_key].append(h)
+            for d_key, sub_list in by_date.items():
+                holdings_by_key[(aid, d_key)] = sub_list
 
-    # ZA Bank 合并银行现金 + 投资市值 => 总资产 ending_equity
-    for (aid, ym), dst in by_acct_month.items():
+    for (aid, _), dst in by_acct_month.items():
         dst["deposit"] = round(dst["deposit"], 2)
         dst["withdraw"] = round(dst["withdraw"], 2)
         dst["net_inflow"] = round(dst["deposit"] - dst["withdraw"], 2)
@@ -1147,8 +1222,8 @@ def merge_trading_batch(items: list[dict]) -> dict:
         monthly_list.append(row)
 
     holdings_list = []
-    for aid, (_as_of, hlist) in holdings_by_acct.items():
-        holdings_list.extend(hlist)
+    for key in sorted(holdings_by_key.keys()):
+        holdings_list.extend(holdings_by_key[key])
 
     return {"monthly": monthly_list, "holdings": holdings_list}
 

@@ -37,6 +37,8 @@ def overview_data(conn, year: str | None = None):
     consume_by_cat = defaultdict(float)
     cat_names = {}
     for f in flows:
+        if f["type"] not in ("income", "expense"):
+            continue
         m = int(f["date"][5:7])
         by_month[m].append(f)
         if f["type"] == "expense" and f.get("grp") != "deduct":
@@ -100,12 +102,18 @@ def overview_data(conn, year: str | None = None):
 
 
 def income_statement(conn, year: str | None = None):
-    y = year or latest_flow_year(conn)
+    is_years = sorted(set(years(conn)) | set(trading.trading_years(conn)), reverse=True)
+    if year:
+        y = year
+    else:
+        r_f = conn.execute("SELECT MAX(substr(date, 1, 4)) FROM flows").fetchone()
+        r_t = conn.execute("SELECT MAX(substr(month, 1, 4)) FROM trading_monthly").fetchone()
+        cands = [x[0] for x in (r_f, r_t) if x and x[0]]
+        y = max(cands) if cands else str(Date.today().year)
     last_row = conn.execute(
         "SELECT MAX(substr(date, 6, 2)) FROM flows WHERE substr(date, 1, 4)=?", (y,)
     ).fetchone()
-    last = int(last_row[0] or 0)
-    months = list(range(1, last + 1))
+    last_flow = int(last_row[0] or 0)
 
     flows = db.rows(conn.execute(
         "SELECT f.*, c.grp, c.name AS cat_name FROM flows f LEFT JOIN categories c ON c.id = f.category_id "
@@ -120,6 +128,8 @@ def income_statement(conn, year: str | None = None):
     cat_names = {}
 
     for f in flows:
+        if f["type"] not in ("income", "expense"):
+            continue
         m = int(f["date"][5:7])
         by_month[m].append(f)
         if f["category_id"]:
@@ -133,17 +143,26 @@ def income_statement(conn, year: str | None = None):
             consume_by_cat[key] += f["amount"]
             cat_names[key] = f["cat_name"] or "未分类"
 
-    # 方案 A：汇总交易账户已实现盈亏（按实时汇率折算人民币）+ 流水中的已实现投资损益
+    # 方案 A：汇总交易账户已实现盈亏 + 利息分红 + 资金费（按实时汇率折算人民币）+ 流水中的已实现投资损益
     rates = trading.get_fx_rates(conn)
     trading_realized = [0.0] * 12
     for tr in db.rows(conn.execute(
-        "SELECT month, currency, realized_pnl FROM trading_monthly WHERE substr(month, 1, 4)=?",
+        "SELECT month, currency, realized_pnl, yield_income, funding_fee "
+        "FROM trading_monthly WHERE substr(month, 1, 4)=?",
         (y,),
     )):
-        pnl = float(tr["realized_pnl"] or 0.0)
-        if abs(pnl) >= 0.005:
+        tr_ret = (
+            float(tr["realized_pnl"] or 0.0)
+            + float(tr["yield_income"] or 0.0)
+            + float(tr["funding_fee"] or 0.0)
+        )
+        if abs(tr_ret) >= 0.005:
             tm = int(tr["month"][5:7])
-            trading_realized[tm - 1] += trading.to_cny(pnl, tr["currency"], rates)
+            trading_realized[tm - 1] += trading.to_cny(tr_ret, tr["currency"], rates)
+
+    last_tr = max((i + 1 for i, v in enumerate(trading_realized) if abs(v) >= 0.005), default=0)
+    last = max(last_flow, last_tr)
+    months = list(range(1, last + 1))
 
     summary = {}
     monthly = []
@@ -165,7 +184,7 @@ def income_statement(conn, year: str | None = None):
         if m in months:
             summary[m] = s
             comprehensive[m] = comp
-        monthly.append({"month": f"{y}-{m:02d}", "m": m, "has_data": len(mf) > 0, **s})
+        monthly.append({"month": f"{y}-{m:02d}", "m": m, "has_data": len(mf) > 0 or abs(rt) >= 0.005, **s})
 
     total = ledger.summarize(flows)
     total_rt = round(sum(trading_realized), 2)
@@ -224,7 +243,7 @@ def income_statement(conn, year: str | None = None):
         "monthly": monthly,
         "consume_breakdown": consume_breakdown,
         "recent_12": recent_12,
-        "years": years(conn),
+        "years": is_years,
     }
 
 
@@ -364,6 +383,8 @@ def sankey_data(conn, month: str | None = None, year: str | None = None) -> dict
     cat_meta = {}
 
     for f in flows:
+        if f["type"] not in ("income", "expense"):
+            continue
         cid = f["category_id"] or 0
         cname = f["cat_name"] or ("未分类收入" if f["type"] == "income" else "未分类支出")
         cat_meta[(f["type"], cid)] = cname
@@ -378,12 +399,24 @@ def sankey_data(conn, month: str | None = None, year: str | None = None) -> dict
 
     inc_items = [(cid, round(v, 2)) for cid, v in inc_by_cat.items() if v > 0.01]
     inc_items.sort(key=lambda x: -x[1])
+    inc_neg_items = [(cid, cat_meta[("income", cid)], round(-v, 2)) for cid, v in inc_by_cat.items() if v < -0.01]
+    inc_neg_items.sort(key=lambda x: -x[2])
+    inc_adj_out = round(sum(val for _, _, val in inc_neg_items), 2)
+
     ded_items = [(cid, round(v, 2)) for cid, v in ded_by_cat.items() if v > 0.01]
     ded_items.sort(key=lambda x: -x[1])
     con_items_raw = [(cid, round(v, 2)) for cid, v in con_by_cat.items() if v > 0.01]
     con_items_raw.sort(key=lambda x: -x[1])
 
-    # 消费分类保留 Top 6，小项合并进「其他消费项」以保持桑基图整洁
+    # 净退款分类（如当期某分类退款大于消费）：作为资金流入项计入桑基图守恒，同时在净消费汇总中冲减
+    ded_refund_items = [(cid, cat_meta[("expense", cid)], round(-v, 2)) for cid, v in ded_by_cat.items() if v < -0.01]
+    con_refund_items = [(cid, cat_meta[("expense", cid)], round(-v, 2)) for cid, v in con_by_cat.items() if v < -0.01]
+    refund_items = sorted(ded_refund_items + con_refund_items, key=lambda x: -x[2])
+    ded_refund_in = round(sum(val for _, _, val in ded_refund_items), 2)
+    con_refund_in = round(sum(val for _, _, val in con_refund_items), 2)
+    total_refund_in = round(ded_refund_in + con_refund_in, 2)
+
+    # 消费分类保留 Top 6，小项合并进「其余消费」以保持桑基图整洁
     con_items = []
     other_con = 0.0
     for idx, (cid, val) in enumerate(con_items_raw):
@@ -394,9 +427,12 @@ def sankey_data(conn, month: str | None = None, year: str | None = None) -> dict
     if other_con > 0.01:
         con_items.append((None, "其余消费", round(other_con, 2)))
 
-    total_income = round(sum(v for _, v in inc_items), 2)
-    total_deduct = round(sum(v for _, v in ded_items), 2)
-    total_consume = round(sum(v for _, _, v in con_items), 2)
+    gross_income = round(sum(v for _, v in inc_items), 2)
+    total_income = round(gross_income - inc_adj_out, 2)
+    gross_deduct = round(sum(v for _, v in ded_items), 2)
+    gross_consume = round(sum(v for _, _, v in con_items), 2)
+    total_deduct = round(gross_deduct - ded_refund_in, 2)
+    total_consume = round(gross_consume - con_refund_in, 2)
     total_expense = round(total_deduct + total_consume, 2)
     balance = round(total_income - total_expense, 2)
 
@@ -407,15 +443,16 @@ def sankey_data(conn, month: str | None = None, year: str | None = None) -> dict
     total_tr_out = round(sum(-t["net_inflow_cny"] for t in neg_tr), 2)
 
     # 流量守恒计算：
-    # 支出 + 正向流入交易账户 = 右侧总需求
-    # 若总需求 > total_income，则优先由交易账户净回流补足，剩余由「动用存量资金」补足
-    total_need = round(total_deduct + total_consume + total_tr_in, 2)
-    cash_retained = round(max(0.0, total_income - total_need), 2)
-    shortfall = round(max(0.0, total_need - total_income), 2)
+    # 可用流入 = 正向收入 + 净退款返还；去向需求 = 正向工资减扣 + 正向日常消费 + 收入冲减 + 流入交易账户
+    # 若去向需求 > 可用流入，优先由交易账户净回流补足，剩余由「动用存量资金」补足
+    total_available = round(gross_income + total_refund_in, 2)
+    total_need = round(gross_deduct + gross_consume + inc_adj_out + total_tr_in, 2)
+    cash_retained = round(max(0.0, total_available - total_need), 2)
+    shortfall = round(max(0.0, total_need - total_available), 2)
 
     tr_backflow_used = round(min(shortfall, total_tr_out), 2)
     from_savings = round(max(0.0, shortfall - tr_backflow_used), 2)
-    hub_total = round(total_income + tr_backflow_used + from_savings, 2)
+    hub_total = round(total_available + tr_backflow_used + from_savings, 2)
 
     if hub_total < 0.01:
         return {
@@ -460,6 +497,11 @@ def sankey_data(conn, month: str | None = None, year: str | None = None) -> dict
         href = bill_href(f"cat={cid}" if cid else "uncategorized=1&utype=income")
         add_node(nid, cat_meta[("income", cid)], 0, val, "income", href)
         add_link(nid, "hub", val, "income")
+    for idx, (cid, cname, val) in enumerate(refund_items):
+        nid = f"ref_{cid if cid else f'uncat_{idx}'}"
+        href = bill_href(f"cat={cid}" if cid else "uncategorized=1&utype=expense")
+        add_node(nid, f"{cname}退款", 0, val, "income", href)
+        add_link(nid, "hub", val, "income")
     if tr_backflow_used > 0.01:
         add_node("src_tr_back", "交易账户回流", 0, tr_backflow_used, "invest", "#/trading")
         add_link("src_tr_back", "hub", tr_backflow_used, "invest")
@@ -468,21 +510,30 @@ def sankey_data(conn, month: str | None = None, year: str | None = None) -> dict
         add_link("src_savings", "hub", from_savings, "deficit")
 
     # Layer 1: 中枢
-    hub_lbl = "当期总收入" if (from_savings < 0.01 and tr_backflow_used < 0.01) else "当期可用资金"
+    hub_lbl = "当期总收入" if (from_savings < 0.01 and tr_backflow_used < 0.01 and total_refund_in < 0.01) else "当期可用资金"
     add_node("hub", hub_lbl, 1, hub_total, "hub", bill_prefix)
 
     # Layer 2 & 3: 一级与二级去向
-    if total_deduct > 0.01:
-        add_node("grp_deduct", "工资减扣", 2, total_deduct, "deduct", bill_href("grp=deduct"))
-        add_link("hub", "grp_deduct", total_deduct, "deduct")
+    if inc_adj_out > 0.01:
+        add_node("grp_inc_adj", "收入冲减", 2, inc_adj_out, "deduct", bill_href("type=income"))
+        add_link("hub", "grp_inc_adj", inc_adj_out, "deduct")
+        for idx, (cid, cname, val) in enumerate(inc_neg_items):
+            nid = f"inc_adj_{cid if cid else f'uncat_{idx}'}"
+            href = bill_href(f"cat={cid}" if cid else "uncategorized=1&utype=income")
+            add_node(nid, f"{cname}冲减", 3, val, "deduct", href)
+            add_link("grp_inc_adj", nid, val, "deduct")
+
+    if gross_deduct > 0.01:
+        add_node("grp_deduct", "工资减扣", 2, gross_deduct, "deduct", bill_href("grp=deduct"))
+        add_link("hub", "grp_deduct", gross_deduct, "deduct")
         for cid, val in ded_items:
             nid = f"ded_{cid}"
             add_node(nid, cat_meta[("expense", cid)], 3, val, "deduct", bill_href(f"cat={cid}"))
             add_link("grp_deduct", nid, val, "deduct")
 
-    if total_consume > 0.01:
-        add_node("grp_consume", "日常消费", 2, total_consume, "consume", bill_href("grp=consume"))
-        add_link("hub", "grp_consume", total_consume, "consume")
+    if gross_consume > 0.01:
+        add_node("grp_consume", "日常消费", 2, gross_consume, "consume", bill_href("grp=consume"))
+        add_link("hub", "grp_consume", gross_consume, "consume")
         for idx, (cid, cname, val) in enumerate(con_items):
             nid = f"con_{cid if cid is not None else f'other_{idx}'}"
             href = bill_href(f"cat={cid}" if cid else ("uncategorized=1&utype=expense" if cid == 0 else "grp=consume"))

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta
 
@@ -108,6 +110,7 @@ def preview(conn, files, passwords=None):
 
 def _preview_raw(conn, raw_files: list[tuple[str, bytes | None, str | None]], passwords: list[str]):
     out_files, flow_rows, trading_items, errors, locked_files = [], [], [], [], []
+    seen_trading_hashes: set[str] = set()
 
     for name, data, pre_err in raw_files:
         if pre_err is not None or data is None:
@@ -141,20 +144,26 @@ def _preview_raw(conn, raw_files: list[tuple[str, bytes | None, str | None]], pa
                 r["file"] = name
                 flow_rows.append(r)
         else:
-            tr = parsed["trading"]
+            fhash = hashlib.sha256(data).hexdigest()
+            tr = dict(parsed["trading"])
+            tr["kind"] = kind
             m_cnt = len(tr.get("monthly", {}))
             h_cnt = len(tr.get("holdings", []))
+            is_dup_file = fhash in seen_trading_hashes
+            seen_trading_hashes.add(fhash)
             out_files.append({
                 "name": name,
                 "source": tr["account_id"],
                 "kind": kind,
                 "domain": "trading",
                 "label": trading_parsers.FILE_KIND_LABELS.get(kind, kind),
-                "count": m_cnt,
-                "holdings_count": h_cnt,
+                "count": 0 if is_dup_file else m_cnt,
+                "holdings_count": 0 if is_dup_file else h_cnt,
                 "encoding": enc,
+                "duplicate": is_dup_file,
             })
-            trading_items.append(tr)
+            if not is_dup_file:
+                trading_items.append(tr)
 
     # 1. 日常收支流水：去重 + 跳过 + 非收支分类
     existing = {
@@ -228,8 +237,36 @@ def _preview_raw(conn, raw_files: list[tuple[str, bytes | None, str | None]], pa
     }
 
 
+_NON_CC_PAYMENT_TOKENS = (
+    "余额宝", "账户余额", "零钱通", "零钱", "花呗", "亲属卡", "亲情卡",
+    "白条", "月付", "储蓄卡", "借记卡", "红包", "积分", "先用后付", "小荷包",
+)
+
+
+def _is_incompatible_payment_method(pm: str, last4: str) -> bool:
+    """判断钱包支付方式是否与目标信用卡明确冲突；未知/空支付方式返回 False 以保留兜底匹配。"""
+    s = (pm or "").strip()
+    if not s or s in ("/", "-", "其他", "未知"):
+        return False
+    # 明确标明该张信用卡尾号（含组合支付如「农业银行信用卡(1234)&红包」）
+    if last4 and last4 in s:
+        if ("储蓄卡" in s or "借记卡" in s) and "信用卡" not in s:
+            return True
+        return False
+    # 含其他 4 位卡号（且非目标卡尾号）
+    if last4 and re.search(r"\d{4}", s):
+        return True
+    # 明确使用钱包余额/余额宝/花呗/储蓄卡等非信用卡方式
+    if any(tok in s for tok in _NON_CC_PAYMENT_TOKENS):
+        return True
+    # 明确指向其他银行（非农业银行）
+    if "银行" in s and "农业" not in s and "农行" not in s:
+        return True
+    return False
+
+
 def _cross_verify_credit_card(conn, flow_rows: list[dict]) -> tuple[dict | None, set[int]]:
-    """信用卡消费/退货与支付宝/微信记录（含本批 + 数据库已有）交叉验证。"""
+    """信用卡消费/退货与支付宝/微信支出记录（含本批 + 数据库已有）交叉验证。"""
     cc_rows = [r for r in flow_rows if r["source"] == "credit_card" and r["state"] == "ok"]
     if not cc_rows:
         return None, set()
@@ -239,11 +276,16 @@ def _cross_verify_credit_card(conn, flow_rows: list[dict]) -> tuple[dict | None,
     max_d = (datetime.strptime(max(cc_dates), "%Y-%m-%d") + timedelta(days=4)).strftime("%Y-%m-%d")
     card_last4s = {r.get("card_last4") for r in cc_rows if r.get("card_last4")}
 
-    # 构建候选池：本批 alipay/wechat（非 skipped）+ 数据库中时间段内的 alipay/wechat
+    # 构建候选池：本批 alipay/wechat 支出（跳过 skipped/duplicate 并按订单号去重）+ 数据库中时间段内的 alipay/wechat 支出
     candidates = []
     batch_orders = set()
     for r in flow_rows:
-        if r["source"] in ("alipay", "wechat") and r["state"] not in ("skipped",):
+        if r["source"] in ("alipay", "wechat") and r.get("type") == "expense" and r["state"] not in ("skipped", "duplicate"):
+            okey = (r["source"], r["order_no"]) if r.get("order_no") else None
+            if okey and okey in batch_orders:
+                continue
+            if okey:
+                batch_orders.add(okey)
             candidates.append({
                 "origin": "batch",
                 "ref": r,
@@ -255,8 +297,6 @@ def _cross_verify_credit_card(conn, flow_rows: list[dict]) -> tuple[dict | None,
                 "payment_method": r.get("payment_method", ""),
                 "used": False,
             })
-            if r.get("order_no"):
-                batch_orders.add((r["source"], r["order_no"]))
 
     db_rows = db.rows(conn.execute(
         "SELECT id, source, date, amount, merchant, order_no, payment_method "
@@ -314,6 +354,8 @@ def _cross_verify_credit_card(conn, flow_rows: list[dict]) -> tuple[dict | None,
 
             diff = abs(abs(cand["amount"]) - abs(cc_amt))
             pm = cand["payment_method"]
+            if _is_incompatible_payment_method(pm, last4):
+                continue
             has_promo = ("立减" in pm or "优惠" in pm)
             # 精确匹配（≤0.02）或支付宝碰一下立减（支付宝原价略高于信用卡实扣，差额 ≤15 元）
             if diff <= 0.02:
@@ -507,11 +549,7 @@ def _build_trading_preview(conn, trading_items: list[dict]) -> dict:
             "internal_transfer_usd": round(int_xfer, 2),
         })
 
-    return {
-        "accounts": accounts,
-        "monthly": merged["monthly"],
-        "holdings": merged["holdings"],
-    }
+    return {"accounts": accounts, "monthly": merged["monthly"], "holdings": merged["holdings"]}
 
 
 def confirm(conn, payload):
@@ -574,9 +612,28 @@ def confirm(conn, payload):
                 (ts, int(fid)),
             )
 
-        # 幂等写入交易账户月度汇总（纯原币种）
+        # 幂等写入交易账户月度汇总（纯原币种；若新批次未提供期末快照则保留已有非空快照）
         tm_n = 0
         for m in trading_monthly:
+            merged_m = dict(m)
+            existing_tm = db.one(conn.execute(
+                "SELECT ending_equity, cash_balance, invest_value, breakdown_json, metrics_json "
+                "FROM trading_monthly WHERE account_id=? AND month=?",
+                (m["account_id"], m["month"]),
+            ))
+            if existing_tm:
+                for vk in ("ending_equity", "cash_balance", "invest_value"):
+                    if merged_m.get(vk) is None and existing_tm[vk] is not None:
+                        merged_m[vk] = existing_tm[vk]
+                if not merged_m.get("breakdown") and existing_tm["breakdown_json"]:
+                    merged_m["breakdown"] = json.loads(existing_tm["breakdown_json"])
+                old_metrics = json.loads(existing_tm["metrics_json"] or "{}")
+                inc_metrics = dict(merged_m.get("metrics") or {})
+                for tk in ("internal_in_usd", "internal_out_usd"):
+                    if tk in old_metrics and tk not in inc_metrics:
+                        inc_metrics[tk] = old_metrics[tk]
+                merged_m["metrics"] = inc_metrics
+
             conn.execute(
                 "INSERT OR REPLACE INTO trading_monthly("
                 "account_id,month,currency,deposit,withdraw,net_inflow,realized_pnl,"
@@ -584,21 +641,21 @@ def confirm(conn, payload):
                 "ending_equity,cash_balance,invest_value,breakdown_json,metrics_json,updated"
                 ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    m["account_id"], m["month"], m["currency"],
-                    round(float(m.get("deposit", 0)), 2),
-                    round(float(m.get("withdraw", 0)), 2),
-                    round(float(m.get("net_inflow", 0)), 2),
-                    round(float(m.get("realized_pnl", 0)), 2),
-                    round(float(m.get("yield_income", 0)), 2),
-                    round(float(m.get("fees", 0)), 2),
-                    round(float(m.get("funding_fee", 0)), 2),
-                    int(m.get("trade_count", 0)),
-                    round(float(m.get("trade_volume", 0)), 2),
-                    round(float(m["ending_equity"]), 2) if m.get("ending_equity") is not None else None,
-                    round(float(m["cash_balance"]), 2) if m.get("cash_balance") is not None else None,
-                    round(float(m["invest_value"]), 2) if m.get("invest_value") is not None else None,
-                    json.dumps(m.get("breakdown") or {}, ensure_ascii=False),
-                    json.dumps(m.get("metrics") or {}, ensure_ascii=False),
+                    merged_m["account_id"], merged_m["month"], merged_m["currency"],
+                    round(float(merged_m.get("deposit", 0)), 2),
+                    round(float(merged_m.get("withdraw", 0)), 2),
+                    round(float(merged_m.get("net_inflow", 0)), 2),
+                    round(float(merged_m.get("realized_pnl", 0)), 2),
+                    round(float(merged_m.get("yield_income", 0)), 2),
+                    round(float(merged_m.get("fees", 0)), 2),
+                    round(float(merged_m.get("funding_fee", 0)), 2),
+                    int(merged_m.get("trade_count", 0)),
+                    round(float(merged_m.get("trade_volume", 0)), 2),
+                    round(float(merged_m["ending_equity"]), 2) if merged_m.get("ending_equity") is not None else None,
+                    round(float(merged_m["cash_balance"]), 2) if merged_m.get("cash_balance") is not None else None,
+                    round(float(merged_m["invest_value"]), 2) if merged_m.get("invest_value") is not None else None,
+                    json.dumps(merged_m.get("breakdown") or {}, ensure_ascii=False),
+                    json.dumps(merged_m.get("metrics") or {}, ensure_ascii=False),
                     ts,
                 ),
             )

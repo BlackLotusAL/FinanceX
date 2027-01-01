@@ -84,7 +84,7 @@ function execKpiRow(t, bs) {
   const rate = t.rate !== null && t.rate !== undefined ? `${(t.rate * 100).toFixed(1)}%` : '<span class="mut">—</span>';
 
   return `<div class="kpi-row">
-<a class="kpi" href="#/trading?year=${esc(bs?.year || '')}" style="text-decoration:none;color:inherit"><span class="l">净资产</span><span class="v up">${nw !== null && nw > 0 ? `¥${fmt(nw, 0)}` : '—'}</span>${nwSub}</a>
+<a class="kpi" href="#/trading?year=${esc(bs?.year || '')}" style="text-decoration:none;color:inherit"><span class="l">净资产</span><span class="v ${nw !== null && nw < 0 ? 'dn' : (nw > 0 ? 'up' : '')}">${nw !== null && !bs?.empty ? (nw < 0 ? `−¥${fmt(Math.abs(nw), 0)}` : `¥${fmt(nw, 0)}`) : '—'}</span>${nwSub}</a>
 <div class="kpi"><span class="l">年度收入</span><span class="v">${fmt(t.income, 0)}</span></div>
 <div class="kpi"><span class="l">年度支出</span><span class="v">${fmt(t.expense, 0)}</span>${expSub}</div>
 <div class="kpi"><span class="l">储蓄率</span><span class="v">${rate}</span></div>

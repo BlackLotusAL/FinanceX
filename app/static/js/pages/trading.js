@@ -34,18 +34,22 @@ let S = null;
 export async function render(root) {
   const q = qs();
   const y = /^\d{4}$/.test(q.year || '') ? q.year : '';
-  const [d, bs] = await Promise.all([
+  let [d, bs] = await Promise.all([
     get(`/api/trading${y ? `?year=${y}` : ''}`),
     get(`/api/balance-sheet${y ? `?year=${y}` : ''}`),
   ]);
+  const targetY = y || bs.year || d.year;
+  if (targetY && d.year !== targetY) {
+    d = await get(`/api/trading?year=${targetY}`);
+  }
   S = { root, d, bs, tab: q.acct || 'all', distMode: S?.distMode || 'platform' };
   draw();
 }
 
 function draw() {
   const { root, d, bs, tab, distMode } = S;
-  const years = d.years?.length ? d.years : (bs.years || []);
-  const curY = d.year || bs.year;
+  const years = [...new Set([...(d.years || []), ...(bs.years || [])])].sort((a, b) => b.localeCompare(a));
+  const curY = bs.year || d.year;
   const yearOpts = years.map(v => ({ value: v, label: `${v} 年` }));
   const isEmpty = d.empty && bs.empty;
   const right = isEmpty ? '' : customSelectHtml('year', yearOpts, curY, '选择年份', true, true);
@@ -109,9 +113,13 @@ function bodyView(d, bs, tab, distMode) {
       ? `<span class="sub">年内 <b class="mono ${cls(bss.ytd_delta)}">${sgn(bss.ytd_delta, 0)}</b>${bss.ytd_pct !== null ? ` (${bss.ytd_pct >= 0 ? '+' : ''}${(bss.ytd_pct * 100).toFixed(1)}%)` : ''}</span>`
       : '');
 
+  const netWorth = bss.net_worth ?? s.total_equity_cny ?? 0;
+  const nwCls = netWorth > 0 ? 'up' : (netWorth < 0 ? 'dn' : '');
+  const curY = bs.year || d.year;
+
   const kpis = `<div class="kpi-row">
-<div class="kpi" title="${esc(fxTip)}"><span class="l">总净资产</span><span class="v up">¥${fmt(bss.net_worth || s.total_equity_cny, 0)}</span>${nwSub}</div>
-<div class="kpi"><span class="l">${esc(d.year)} 年净入金</span><span class="v ${cls(s.net_inflow_cny)}">${sgn(s.net_inflow_cny, 0)}</span></div>
+<div class="kpi" title="${esc(fxTip)}"><span class="l">总净资产</span><span class="v ${nwCls}">${netWorth < 0 ? `−¥${fmt(Math.abs(netWorth), 0)}` : `¥${fmt(netWorth, 0)}`}</span>${nwSub}</div>
+<div class="kpi"><span class="l">${esc(curY)} 年净入金</span><span class="v ${cls(s.net_inflow_cny)}">${sgn(s.net_inflow_cny, 0)}</span></div>
 <div class="kpi"><span class="l">已实现盈亏 & 收益</span><span class="v ${cls(s.total_return_cny)}">${sgn(s.total_return_cny, 0)}</span><span class="sub">交易 <b class="mono">${sgn(s.realized_pnl_cny, 0)}</b> · 利息/分红 <b class="mono">${sgn(s.yield_income_cny, 0)}</b></span></div>
 <div class="kpi"><span class="l">手续费 & 资金费</span><span class="v dn">−${fmt(s.fees_cny, 0)}</span>${Math.abs(s.funding_fee_cny) > 0.5 ? `<span class="sub">资金费 <b class="mono ${cls(s.funding_fee_cny)}">${sgn(s.funding_fee_cny, 0)}</b></span>` : ''}</div>
 </div>`;
@@ -126,7 +134,7 @@ function bodyView(d, bs, tab, distMode) {
   } else if (distMode === 'bucket') {
     distBody = bucketBars(bs.by_bucket || []);
   } else {
-    distBody = ccyDonut(bs.by_currency || [], bss.net_worth || s.total_equity_cny);
+    distBody = ccyDonut(bs.by_currency || [], netWorth);
   }
 
   // 非交易资产/负债（如 UUYP 饰品、银行卡活期）纳入分平台卡片展示
